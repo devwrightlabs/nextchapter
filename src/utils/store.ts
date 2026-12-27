@@ -3,6 +3,8 @@ import type { PiUser } from './piSdk';
 
 const DATA_KEY = 'nextchapter.data.v1';
 const CORRUPT_KEY = DATA_KEY + '.corrupt';
+/** Unreadable current data set aside by a restore, kept apart from the recovered copy. */
+const DISPLACED_KEY = DATA_KEY + '.corrupt.displaced';
 const SESSION_KEY = 'nextchapter.pi.user';
 
 export interface LoadResult {
@@ -13,6 +15,12 @@ export interface LoadResult {
   dropped: number;
   /** True when a set-aside copy of unreadable data is available to download or restore. */
   hasRecoveredCopy: boolean;
+  /** True when unreadable data could not be set aside in full (storage refused the write). */
+  copyFailed?: boolean;
+  /** Recovered records left out because a list was already at its limit. */
+  skipped?: number;
+  /** Why a restore was refused. Nothing was changed when this is set. */
+  restoreRefused?: 'newer-version' | 'preserve-failed' | 'write-failed';
 }
 
 function storage(): Storage | null {
@@ -34,16 +42,65 @@ export function readRecoveredCopy(): string | null {
   }
 }
 
-function keepCopy(raw: string): void {
+/** Store the full copy. Returns false when storage refused it, so callers can tell the user. */
+function keepCopy(raw: string): boolean {
   const ls = storage();
-  if (!ls) return;
+  if (!ls) return false;
   try {
     // Never overwrite an earlier set-aside copy with a later, smaller one.
     const existing = ls.getItem(CORRUPT_KEY);
-    if (existing && existing.length >= raw.length) return;
-    ls.setItem(CORRUPT_KEY, raw.slice(0, 400000));
+    if (existing === raw) return true;
+    // An earlier, larger copy stays put; keep this different copy beside it instead of losing it.
+    if (existing && existing.length >= raw.length) return preserveDisplaced(raw);
+    ls.setItem(CORRUPT_KEY, raw);
+    return ls.getItem(CORRUPT_KEY) === raw;
   } catch {
-    /* ignore */
+    return false;
+  }
+}
+
+/**
+ * Keep unreadable current data that a restore is about to replace.
+ * It goes in its own slot when the recovered copy already occupies the main one,
+ * so neither copy is lost. Returns false if it could not be stored in full.
+ */
+function preserveDisplaced(raw: string): boolean {
+  const ls = storage();
+  if (!ls) return false;
+  try {
+    const kept = ls.getItem(CORRUPT_KEY);
+    if (kept === raw) return true;
+    if (!kept) {
+      ls.setItem(CORRUPT_KEY, raw);
+      return ls.getItem(CORRUPT_KEY) === raw;
+    }
+    const displaced = ls.getItem(DISPLACED_KEY);
+    if (displaced === raw) return true;
+    // Do not replace an earlier displaced copy that holds different data.
+    if (displaced && displaced !== raw) return false;
+    ls.setItem(DISPLACED_KEY, raw);
+    return ls.getItem(DISPLACED_KEY) === raw;
+  } catch {
+    return false;
+  }
+}
+
+/** Version number of stored JSON, or null when it cannot be read. */
+function storedVersion(raw: string): number | null {
+  try {
+    const parsed = JSON.parse(raw) as { v?: unknown } | null;
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.v === 'number') return parsed.v;
+  } catch {
+    /* unreadable, not a newer version */
+  }
+  return null;
+}
+
+function isStrictlyValid(raw: string): boolean {
+  try {
+    return Boolean(validateAppData(JSON.parse(raw)));
+  } catch {
+    return false;
   }
 }
 
@@ -72,8 +129,8 @@ export function loadData(): LoadResult {
   if (!raw) return { data: emptyData(), recovered: false, dropped: 0, hasRecoveredCopy: Boolean(readRecoveredCopy()) };
   const result = parseStored(raw);
   // Keep the original bytes. Do not replace the stored value with empty or partial data here.
-  if (result.recovered) keepCopy(raw);
-  return { ...result, hasRecoveredCopy: Boolean(readRecoveredCopy()) };
+  const copyFailed = result.recovered ? !keepCopy(raw) : false;
+  return { ...result, hasRecoveredCopy: Boolean(readRecoveredCopy()), copyFailed };
 }
 
 export function saveData(data: AppData): boolean {
@@ -91,7 +148,8 @@ export function saveData(data: AppData): boolean {
       } catch {
         previousOk = false;
       }
-      if (!previousOk) keepCopy(previous);
+      // If the unreadable previous value cannot be set aside, do not replace it.
+      if (!previousOk && !keepCopy(previous)) return false;
     }
     ls.setItem(DATA_KEY, JSON.stringify(valid));
     return true;
@@ -121,21 +179,55 @@ export function restoreRecoveredCopy(): LoadResult | null {
   } catch {
     return null;
   }
+  const refused = (reason: LoadResult['restoreRefused']): LoadResult => ({
+    data: currentRaw ? parseStored(currentRaw).data : emptyData(),
+    recovered: currentRaw ? parseStored(currentRaw).recovered : false,
+    dropped: 0,
+    hasRecoveredCopy: true,
+    restoreRefused: reason,
+  });
+  if (currentRaw) {
+    const version = storedVersion(currentRaw);
+    // Data written by a newer version of the app must not be replaced by this one.
+    if (version !== null && version > 1) return refused('newer-version');
+    // Unreadable current data that differs from the recovered copy would otherwise be lost.
+    if (!isStrictlyValid(currentRaw) && currentRaw !== raw && !preserveDisplaced(currentRaw)) {
+      return refused('preserve-failed');
+    }
+  }
   // Current data is whatever is stored now, including anything saved after recovery.
   // If it is still the damaged original, use the records that could be salvaged from it.
   const current = currentRaw ? parseStored(currentRaw).data : emptyData();
-  const merged = validateAppData(mergeAppData(current, recovered.data));
+  const skipped = { count: 0 };
+  const merged = validateAppData(mergeAppData(current, recovered.data, skipped));
   if (!merged) return null;
   try {
     ls.setItem(DATA_KEY, JSON.stringify(merged));
   } catch {
-    return null;
+    return refused('write-failed');
   }
   // The set-aside copy stays available for download.
-  return { data: merged, recovered: false, dropped: recovered.dropped, hasRecoveredCopy: true };
+  return {
+    data: merged,
+    recovered: false,
+    dropped: recovered.dropped + skipped.count,
+    skipped: skipped.count,
+    hasRecoveredCopy: true,
+  };
 }
 
-function appendMissing<T extends { id: string }>(current: T[], recovered: T[], limit: number, mergeSame?: (c: T, r: T) => T): T[] {
+interface SkipCounter {
+  count: number;
+}
+
+function appendMissing<T extends { id: string }>(
+  current: T[],
+  recovered: T[],
+  limit: number,
+  skipped: SkipCounter,
+  mergeSame?: (c: T, r: T) => T,
+  weight: (item: T) => number = () => 1,
+): T[] {
   const byId = new Map(recovered.map((r) => [r.id, r]));
   const out = current.map((c) => {
     const r = byId.get(c.id);
@@ -143,11 +235,24 @@ function appendMissing<T extends { id: string }>(current: T[], recovered: T[], l
   });
   const seen = new Set(current.map((c) => c.id));
   for (const r of recovered) {
-    if (seen.has(r.id) || out.length >= limit) continue;
+    if (seen.has(r.id)) continue;
+    if (out.length >= limit) {
+      // The list is full, so this recovered record cannot come back. Count it instead of dropping it silently.
+      skipped.count += weight(r);
+      continue;
+    }
     seen.add(r.id);
     out.push(r);
   }
   return out;
+}
+
+function cycleWeight(cycle: Cycle): number {
+  return 1 + cycle.notes.length;
+}
+
+function clubWeight(club: Club): number {
+  return 1 + club.members.length + club.cycles.reduce((sum, cycle) => sum + cycleWeight(cycle), 0);
 }
 
 /** Recovered values fill gaps; current values win when both have the same key. */
@@ -155,20 +260,20 @@ function mergeRecord<T>(current: Record<string, T>, recovered: Record<string, T>
   return { ...recovered, ...current };
 }
 
-function mergeCycle(current: Cycle, recovered: Cycle): Cycle {
+function mergeCycle(current: Cycle, recovered: Cycle, skipped: SkipCounter): Cycle {
   return {
     ...current,
-    notes: appendMissing<Note>(current.notes, recovered.notes, LIMITS.notes),
+    notes: appendMissing<Note>(current.notes, recovered.notes, LIMITS.notes, skipped),
     progress: mergeRecord(current.progress, recovered.progress),
     ballot: current.ballot ?? recovered.ballot,
   };
 }
 
-function mergeClub(current: Club, recovered: Club): Club {
+function mergeClub(current: Club, recovered: Club, skipped: SkipCounter): Club {
   return {
     ...current,
-    members: appendMissing<Member>(current.members, recovered.members, LIMITS.members),
-    cycles: appendMissing<Cycle>(current.cycles, recovered.cycles, LIMITS.cycles, mergeCycle),
+    members: appendMissing<Member>(current.members, recovered.members, LIMITS.members, skipped),
+    cycles: appendMissing<Cycle>(current.cycles, recovered.cycles, LIMITS.cycles, skipped, (c, r) => mergeCycle(c, r, skipped), cycleWeight),
   };
 }
 
@@ -176,11 +281,11 @@ function mergeClub(current: Club, recovered: Club): Club {
  * Merge recovered records into the current data, including nested members, cycles, and notes.
  * When the same id (or key) exists in both, the current version is kept.
  */
-export function mergeAppData(current: AppData, recovered: AppData): AppData {
+export function mergeAppData(current: AppData, recovered: AppData, skipped: SkipCounter = { count: 0 }): AppData {
   return {
     v: 1,
-    shelf: appendMissing(current.shelf, recovered.shelf, LIMITS.shelf),
-    clubs: appendMissing<Club>(current.clubs, recovered.clubs, LIMITS.clubs, mergeClub),
+    shelf: appendMissing(current.shelf, recovered.shelf, LIMITS.shelf, skipped),
+    clubs: appendMissing<Club>(current.clubs, recovered.clubs, LIMITS.clubs, skipped, (c, r) => mergeClub(c, r, skipped), clubWeight),
     bookmarks: mergeRecord(current.bookmarks, recovered.bookmarks),
   };
 }
