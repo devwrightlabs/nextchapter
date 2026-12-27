@@ -10,7 +10,7 @@ import { SharePage } from './pages/SharePage';
 import { SupportPage } from './pages/SupportPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { emptyData, type AppData } from './utils/model';
-import { loadData, loadPiUser, readRecoveredCopy, restoreRecoveredCopy, saveData, savePiUser } from './utils/store';
+import { listSavedCopies, loadData, loadPiUser, restoreRecoveredCopy, saveData, savePiUser, type SavedCopy } from './utils/store';
 import { downloadText } from './pages/ClubPage';
 import { btnSecondary } from './components/StateViews';
 import type { PiUser } from './utils/piSdk';
@@ -26,6 +26,7 @@ export function App() {
   const [saveError, setSaveError] = useState(false);
   const [copyFailed, setCopyFailed] = useState(false);
   const [confirmRestore, setConfirmRestore] = useState(false);
+  const [savedCopies, setSavedCopies] = useState<SavedCopy[]>([]);
 
   useEffect(() => {
     setUser(loadPiUser());
@@ -34,6 +35,7 @@ export function App() {
     setRecovered(loaded.recovered);
     setDropped(loaded.dropped);
     setHasCopy(loaded.hasRecoveredCopy);
+    setSavedCopies(listSavedCopies());
     setCopyFailed(Boolean(loaded.copyFailed));
     setReady(true);
   }, []);
@@ -45,10 +47,14 @@ export function App() {
     return ok;
   }
 
-  function downloadCopy() {
-    const raw = readRecoveredCopy();
-    if (!raw) return;
-    downloadText('nextchapter-recovered-copy.json', raw, 'application/json');
+  function refreshSavedCopies() {
+    const copies = listSavedCopies();
+    setSavedCopies(copies);
+    setHasCopy(copies.length > 0);
+  }
+
+  function downloadCopy(copy: SavedCopy) {
+    downloadText(copy.filename, copy.raw, 'application/json');
   }
 
   function restoreCopy() {
@@ -70,7 +76,7 @@ export function App() {
     }
     setData(restored.data);
     setRecovered(false);
-    setHasCopy(true);
+    refreshSavedCopies();
     const skipped = restored.skipped ?? 0;
     const unreadable = restored.dropped - skipped;
     const parts = ['Merged the recovered copy into your current data.'];
@@ -102,10 +108,14 @@ export function App() {
                     ? 'The previous data could not be copied on this device, so download a backup before making changes.'
                     : 'A copy of the previous data was kept.'}
                 </p>
-                {hasCopy && (
-                  <div className="flex gap-2">
-                    <button type="button" className={`${btnSecondary} flex-1`} onClick={downloadCopy}>Download recovered copy</button>
-                    <button type="button" className={`${btnSecondary} flex-1`} onClick={() => setConfirmRestore(true)}>Restore recovered copy</button>
+                {savedCopies.length > 0 && (
+                  <div className="flex flex-col gap-2">
+                    {savedCopies.map((copy) => (
+                      <button key={copy.key} type="button" className={`${btnSecondary} w-full`} onClick={() => downloadCopy(copy)}>{copy.label}</button>
+                    ))}
+                    {savedCopies.some((copy) => copy.key === 'nextchapter.data.v1.corrupt') && (
+                      <button type="button" className={`${btnSecondary} w-full`} onClick={() => setConfirmRestore(true)}>Restore recovered copy</button>
+                    )}
                   </div>
                 )}
                 {hasCopy && confirmRestore && (
@@ -119,9 +129,11 @@ export function App() {
                 )}
               </div>
             )}
-            {!recovered && hasCopy && (
-              <div className="mb-3 flex gap-2">
-                <button type="button" className={`${btnSecondary} flex-1`} onClick={downloadCopy}>Download recovered copy</button>
+            {!recovered && savedCopies.length > 0 && (
+              <div className="mb-3 flex flex-col gap-2">
+                {savedCopies.map((copy) => (
+                  <button key={copy.key} type="button" className={`${btnSecondary} w-full`} onClick={() => downloadCopy(copy)}>{copy.label}</button>
+                ))}
               </div>
             )}
             {restoreNote && (
