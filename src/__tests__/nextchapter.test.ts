@@ -472,3 +472,71 @@ describe('Pi sign-in fails closed', () => {
     await assert.rejects(() => attempt(async () => new Response(JSON.stringify({ verified: false }), { status: 401 })), /could not verify/);
   });
 });
+
+describe('restoring the recovered copy merges instead of overwriting', () => {
+  const book = (id: string, title: string) => ({ id, title, author: '', pages: 100, chapters: 10, currentPage: 1, currentChapter: 1, status: 'reading' as const, addedAt: '2026-12-20T12:00:00.000Z' });
+
+  function damagedWithCopy() {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    const c = club();
+    c.cycles[0].notes = [{ id: 'nt_old', chapter: 1, text: 'Recovered note', author: 'Amara', createdAt: '2026-12-20T12:00:00.000Z' }];
+    const raw = JSON.stringify({ v: 1, shelf: [book('bk_old', 'Recovered book')], clubs: [c, { id: 'broken' }], bookmarks: {} });
+    localStorage.setItem('nextchapter.data.v1', raw);
+    const loaded = loadData();
+    assert.equal(loaded.recovered, true);
+    assert.equal(readRecoveredCopy(), raw);
+    return { localStorage, c, loaded };
+  }
+
+  it('a book added after recovery survives a restore, and recovered records are merged back', () => {
+    const { localStorage, c, loaded } = damagedWithCopy();
+    // The user keeps working and adds a new book and a new note after recovery.
+    const after = structuredClone(loaded.data);
+    after.shelf.push(book('bk_new', 'Added after recovery'));
+    after.clubs[0].cycles[0].notes.push({ id: 'nt_new', chapter: 1, text: 'Note after recovery', author: 'Ben', createdAt: '2026-12-21T12:00:00.000Z' });
+    assert.equal(saveData(after), true);
+
+    const restored = restoreRecoveredCopy();
+    assert.ok(restored);
+    const stored = JSON.parse(localStorage.getItem('nextchapter.data.v1')!);
+    assert.deepEqual(stored.shelf.map((b: { id: string }) => b.id).sort(), ['bk_new', 'bk_old']);
+    assert.deepEqual(restored!.data.shelf.map((b) => b.id).sort(), ['bk_new', 'bk_old']);
+    assert.deepEqual(stored.clubs[0].cycles[0].notes.map((n: { id: string }) => n.id).sort(), ['nt_new', 'nt_old']);
+    assert.equal(stored.clubs[0].id, c.id);
+    assert.ok(readRecoveredCopy(), 'the recovered copy stays downloadable');
+    assert.equal(loadData().recovered, false);
+  });
+
+  it('keeps the current version when a recovered record has the same id', () => {
+    const { loaded } = damagedWithCopy();
+    const after = structuredClone(loaded.data);
+    after.shelf[0].title = 'Edited after recovery';
+    after.shelf[0].currentPage = 42;
+    after.clubs[0].cycles[0].notes[0].text = 'Edited note';
+    assert.equal(saveData(after), true);
+    const restored = restoreRecoveredCopy();
+    assert.ok(restored);
+    assert.equal(restored!.data.shelf.length, 1);
+    assert.equal(restored!.data.shelf[0].title, 'Edited after recovery');
+    assert.equal(restored!.data.shelf[0].currentPage, 42);
+    assert.equal(restored!.data.clubs[0].cycles[0].notes[0].text, 'Edited note');
+  });
+
+  it('an unreadable recovered copy changes nothing', () => {
+    const { localStorage, loaded } = damagedWithCopy();
+    const after = structuredClone(loaded.data);
+    after.shelf.push(book('bk_new', 'Added after recovery'));
+    assert.equal(saveData(after), true);
+    const before = localStorage.getItem('nextchapter.data.v1');
+
+    for (const bad of ['{not json', '[1,2,3]', '"text"', 'null', JSON.stringify({ v: 2, shelf: [], clubs: [] })]) {
+      localStorage.setItem('nextchapter.data.v1.corrupt', bad);
+      assert.equal(restoreRecoveredCopy(), null, bad);
+      assert.equal(localStorage.getItem('nextchapter.data.v1'), before, bad);
+      assert.equal(localStorage.getItem('nextchapter.data.v1.corrupt'), bad);
+    }
+    const kept = JSON.parse(localStorage.getItem('nextchapter.data.v1')!);
+    assert.ok(kept.shelf.some((b: { id: string }) => b.id === 'bk_new'));
+  });
+});

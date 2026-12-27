@@ -51,7 +51,7 @@ export function App() {
   function restoreCopy() {
     const restored = restoreRecoveredCopy();
     if (!restored) {
-      setRestoreNote('The recovered copy could not be restored. Download it instead.');
+      setRestoreNote('The recovered copy could not be restored, so nothing was changed. Download it instead.');
       return;
     }
     setData(restored.data);
@@ -59,8 +59,8 @@ export function App() {
     setHasCopy(true);
     setRestoreNote(
       restored.dropped
-        ? `Restored the recovered copy. ${restored.dropped} unreadable record${restored.dropped === 1 ? '' : 's'} could not be kept.`
-        : 'Restored the recovered copy.'
+        ? `Merged the recovered copy into your current data. ${restored.dropped} unreadable record${restored.dropped === 1 ? '' : 's'} could not be kept.`
+        : 'Merged the recovered copy into your current data. Anything saved since was kept.'
     );
   }
 

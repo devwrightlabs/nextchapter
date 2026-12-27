@@ -1,4 +1,4 @@
-import { emptyData, salvageAppData, validateAppData, type AppData } from './model';
+import { emptyData, salvageAppData, validateAppData, LIMITS, type AppData, type Club, type Cycle, type Member, type Note } from './model';
 import type { PiUser } from './piSdk';
 
 const DATA_KEY = 'nextchapter.data.v1';
@@ -104,15 +104,85 @@ export function saveData(data: AppData): boolean {
 export function restoreRecoveredCopy(): LoadResult | null {
   const raw = readRecoveredCopy();
   if (!raw) return null;
-  const result = parseStored(raw);
-  const ls = storage();
-  if (!ls) return null;
+  // Refuse an unreadable copy instead of treating it as empty data.
+  let parsed: unknown;
   try {
-    ls.setItem(DATA_KEY, JSON.stringify(result.data));
+    parsed = JSON.parse(raw);
   } catch {
     return null;
   }
-  return { ...result, recovered: false, hasRecoveredCopy: true };
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || (parsed as { v?: unknown }).v !== 1) return null;
+  const recovered = salvageAppData(parsed);
+  const ls = storage();
+  if (!ls) return null;
+  let currentRaw: string | null;
+  try {
+    currentRaw = ls.getItem(DATA_KEY);
+  } catch {
+    return null;
+  }
+  // Current data is whatever is stored now, including anything saved after recovery.
+  // If it is still the damaged original, use the records that could be salvaged from it.
+  const current = currentRaw ? parseStored(currentRaw).data : emptyData();
+  const merged = validateAppData(mergeAppData(current, recovered.data));
+  if (!merged) return null;
+  try {
+    ls.setItem(DATA_KEY, JSON.stringify(merged));
+  } catch {
+    return null;
+  }
+  // The set-aside copy stays available for download.
+  return { data: merged, recovered: false, dropped: recovered.dropped, hasRecoveredCopy: true };
+}
+
+function appendMissing<T extends { id: string }>(current: T[], recovered: T[], limit: number, mergeSame?: (c: T, r: T) => T): T[] {
+  const byId = new Map(recovered.map((r) => [r.id, r]));
+  const out = current.map((c) => {
+    const r = byId.get(c.id);
+    return r && mergeSame ? mergeSame(c, r) : c;
+  });
+  const seen = new Set(current.map((c) => c.id));
+  for (const r of recovered) {
+    if (seen.has(r.id) || out.length >= limit) continue;
+    seen.add(r.id);
+    out.push(r);
+  }
+  return out;
+}
+
+/** Recovered values fill gaps; current values win when both have the same key. */
+function mergeRecord<T>(current: Record<string, T>, recovered: Record<string, T>): Record<string, T> {
+  return { ...recovered, ...current };
+}
+
+function mergeCycle(current: Cycle, recovered: Cycle): Cycle {
+  return {
+    ...current,
+    notes: appendMissing<Note>(current.notes, recovered.notes, LIMITS.notes),
+    progress: mergeRecord(current.progress, recovered.progress),
+    ballot: current.ballot ?? recovered.ballot,
+  };
+}
+
+function mergeClub(current: Club, recovered: Club): Club {
+  return {
+    ...current,
+    members: appendMissing<Member>(current.members, recovered.members, LIMITS.members),
+    cycles: appendMissing<Cycle>(current.cycles, recovered.cycles, LIMITS.cycles, mergeCycle),
+  };
+}
+
+/**
+ * Merge recovered records into the current data, including nested members, cycles, and notes.
+ * When the same id (or key) exists in both, the current version is kept.
+ */
+export function mergeAppData(current: AppData, recovered: AppData): AppData {
+  return {
+    v: 1,
+    shelf: appendMissing(current.shelf, recovered.shelf, LIMITS.shelf),
+    clubs: appendMissing<Club>(current.clubs, recovered.clubs, LIMITS.clubs, mergeClub),
+    bookmarks: mergeRecord(current.bookmarks, recovered.bookmarks),
+  };
 }
 
 export function loadPiUser(): PiUser | null {
