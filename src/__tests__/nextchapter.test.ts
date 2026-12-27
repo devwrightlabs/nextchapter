@@ -540,3 +540,134 @@ describe('restoring the recovered copy merges instead of overwriting', () => {
     assert.ok(kept.shelf.some((b: { id: string }) => b.id === 'bk_new'));
   });
 });
+
+describe('restore follow-ups: preserve unreadable current data, count skipped records, keep full copies', () => {
+  const book = (id: string, title: string) => ({ id, title, author: '', pages: 100, chapters: 10, currentPage: 1, currentChapter: 1, status: 'reading' as const, addedAt: '2026-12-20T12:00:00.000Z' });
+
+  function damagedWithCopy() {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    const c = club();
+    c.cycles[0].notes = [{ id: 'nt_old', chapter: 1, text: 'Recovered note', author: 'Amara', createdAt: '2026-12-20T12:00:00.000Z' }];
+    const raw = JSON.stringify({ v: 1, shelf: [book('bk_old', 'Recovered book')], clubs: [c, { id: 'broken' }], bookmarks: {} });
+    localStorage.setItem('nextchapter.data.v1', raw);
+    const loaded = loadData();
+    assert.equal(loaded.recovered, true);
+    assert.equal(readRecoveredCopy(), raw);
+    return { localStorage, c, loaded, raw };
+  }
+
+  function storedCopies(ls: ReturnType<typeof memoryStorage>) {
+    return [
+      ls.getItem('nextchapter.data.v1'),
+      ls.getItem('nextchapter.data.v1.corrupt'),
+      ls.getItem('nextchapter.data.v1.corrupt.displaced'),
+    ];
+  }
+
+  it('keeps unreadable current data that differs from the recovered copy', () => {
+    const { localStorage, raw } = damagedWithCopy();
+    const unreadableNow = '{"v":1,"shelf":[{"id":"bk_later","title":"Written later but damaged"';
+    assert.notEqual(unreadableNow, raw);
+    localStorage.setItem('nextchapter.data.v1', unreadableNow);
+    const restored = restoreRecoveredCopy();
+    assert.ok(restored);
+    assert.equal(restored!.restoreRefused, undefined);
+    assert.ok(storedCopies(localStorage).includes(unreadableNow), 'the unreadable current data is preserved');
+    assert.equal(readRecoveredCopy(), raw, 'the recovered copy is still downloadable');
+    const stored = JSON.parse(localStorage.getItem('nextchapter.data.v1')!);
+    assert.ok(stored.shelf.some((b: { id: string }) => b.id === 'bk_old'));
+  });
+
+  it('refuses to overwrite data saved by a newer version', () => {
+    const { localStorage } = damagedWithCopy();
+    const newer = JSON.stringify({ v: 2, shelf: [], clubs: [], bookmarks: {}, futureField: true });
+    localStorage.setItem('nextchapter.data.v1', newer);
+    const restored = restoreRecoveredCopy();
+    assert.ok(restored);
+    assert.equal(restored!.restoreRefused, 'newer-version');
+    assert.equal(localStorage.getItem('nextchapter.data.v1'), newer);
+  });
+
+  it('refuses the restore when the unreadable current data cannot be preserved', () => {
+    const { localStorage } = damagedWithCopy();
+    const unreadableNow = '{broken later data';
+    localStorage.setItem('nextchapter.data.v1', unreadableNow);
+    const originalSet = localStorage.setItem;
+    localStorage.setItem = (k: string, v: string) => {
+      if (k !== 'nextchapter.data.v1') throw new Error('quota');
+      originalSet(k, v);
+    };
+    const restored = restoreRecoveredCopy();
+    localStorage.setItem = originalSet;
+    assert.ok(restored);
+    assert.equal(restored!.restoreRefused, 'preserve-failed');
+    assert.equal(localStorage.getItem('nextchapter.data.v1'), unreadableNow);
+  });
+
+  it('counts recovered books left out because the shelf is full', () => {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    const recoveredShelf = Array.from({ length: 5 }, (_, i) => book('bk_rec_' + i, 'Recovered ' + i));
+    const raw = JSON.stringify({ v: 1, shelf: [...recoveredShelf, { id: 'broken' }], clubs: [], bookmarks: {} });
+    localStorage.setItem('nextchapter.data.v1', raw);
+    const loaded = loadData();
+    assert.equal(loaded.recovered, true);
+    const full = structuredClone(loaded.data);
+    full.shelf = Array.from({ length: 200 }, (_, i) => book('bk_cur_' + i, 'Current ' + i));
+    assert.equal(saveData(full), true);
+    const restored = restoreRecoveredCopy();
+    assert.ok(restored);
+    assert.equal(restored!.data.shelf.length, 200);
+    assert.equal(restored!.skipped, 5);
+    assert.ok(restored!.dropped >= 5, 'skipped records are included in the dropped count');
+    assert.equal(restored!.data.shelf.some((b) => b.id.startsWith('bk_rec_')), false);
+  });
+
+  it('counts recovered notes left out because a cycle already has the maximum', () => {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    const c = club();
+    const note = (id: string) => ({ id, chapter: 1, text: 'Note ' + id, author: 'Amara', createdAt: '2026-12-20T12:00:00.000Z' });
+    c.cycles[0].notes = [note('nt_rec_1'), note('nt_rec_2')];
+    const raw = JSON.stringify({ v: 1, shelf: [], clubs: [c, { id: 'broken' }], bookmarks: {} });
+    localStorage.setItem('nextchapter.data.v1', raw);
+    const loaded = loadData();
+    assert.equal(loaded.recovered, true);
+    const full = structuredClone(loaded.data);
+    full.clubs[0].cycles[0].notes = Array.from({ length: 80 }, (_, i) => note('nt_cur_' + i));
+    assert.equal(saveData(full), true);
+    const restored = restoreRecoveredCopy();
+    assert.ok(restored);
+    assert.equal(restored!.data.clubs[0].cycles[0].notes.length, 80);
+    assert.equal(restored!.skipped, 2);
+  });
+
+  it('stores a recovered copy longer than 400,000 characters in full', () => {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    const big = '{"v":1,"shelf":"oops","pad":"' + 'x'.repeat(450000) + '"}';
+    assert.ok(big.length > 400000);
+    localStorage.setItem('nextchapter.data.v1', big);
+    const loaded = loadData();
+    assert.equal(loaded.recovered, true);
+    assert.equal(loaded.copyFailed, false);
+    assert.equal(readRecoveredCopy(), big);
+  });
+
+  it('reports when the recovered copy cannot be stored', () => {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    const originalSet = localStorage.setItem;
+    localStorage.setItem('nextchapter.data.v1', '{"v":1,"shelf":"oops"}');
+    localStorage.setItem = (k: string, v: string) => {
+      if (k.startsWith('nextchapter.data.v1.corrupt')) throw new Error('quota');
+      originalSet(k, v);
+    };
+    const loaded = loadData();
+    localStorage.setItem = originalSet;
+    assert.equal(loaded.recovered, true);
+    assert.equal(loaded.copyFailed, true);
+    assert.equal(loaded.hasRecoveredCopy, false);
+  });
+});

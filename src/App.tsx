@@ -24,6 +24,8 @@ export function App() {
   const [hasCopy, setHasCopy] = useState(false);
   const [restoreNote, setRestoreNote] = useState<string | null>(null);
   const [saveError, setSaveError] = useState(false);
+  const [copyFailed, setCopyFailed] = useState(false);
+  const [confirmRestore, setConfirmRestore] = useState(false);
 
   useEffect(() => {
     setUser(loadPiUser());
@@ -32,6 +34,7 @@ export function App() {
     setRecovered(loaded.recovered);
     setDropped(loaded.dropped);
     setHasCopy(loaded.hasRecoveredCopy);
+    setCopyFailed(Boolean(loaded.copyFailed));
     setReady(true);
   }, []);
 
@@ -49,19 +52,32 @@ export function App() {
   }
 
   function restoreCopy() {
+    setConfirmRestore(false);
     const restored = restoreRecoveredCopy();
     if (!restored) {
       setRestoreNote('The recovered copy could not be restored, so nothing was changed. Download it instead.');
       return;
     }
+    if (restored.restoreRefused) {
+      const why =
+        restored.restoreRefused === 'newer-version'
+          ? 'The data on this device was saved by a newer version of NextChapter, so it was not replaced.'
+          : restored.restoreRefused === 'preserve-failed'
+            ? 'The unreadable data on this device could not be set aside first, so nothing was changed.'
+            : 'This device could not save the restored data, so nothing was changed.';
+      setRestoreNote(why + ' Download the recovered copy if you need it.');
+      return;
+    }
     setData(restored.data);
     setRecovered(false);
     setHasCopy(true);
-    setRestoreNote(
-      restored.dropped
-        ? `Merged the recovered copy into your current data. ${restored.dropped} unreadable record${restored.dropped === 1 ? '' : 's'} could not be kept.`
-        : 'Merged the recovered copy into your current data. Anything saved since was kept.'
-    );
+    const skipped = restored.skipped ?? 0;
+    const unreadable = restored.dropped - skipped;
+    const parts = ['Merged the recovered copy into your current data.'];
+    if (unreadable > 0) parts.push(`${unreadable} unreadable record${unreadable === 1 ? '' : 's'} could not be kept.`);
+    if (skipped > 0) parts.push(`${skipped} recovered record${skipped === 1 ? ' was' : 's were'} left out because a list was already full.`);
+    if (unreadable <= 0 && skipped <= 0) parts.push('Anything saved since was kept.');
+    setRestoreNote(parts.join(' '));
   }
 
   function handleSignedIn(next: PiUser) {
@@ -81,12 +97,24 @@ export function App() {
                 <p>
                   Some saved data on this device could not be read.
                   {dropped > 0 ? ` ${dropped} unreadable record${dropped === 1 ? ' was' : 's were'} set aside.` : ''}
-                  {' '}Everything else that could be read is still here. A copy of the previous data was kept.
+                  {' '}Everything else that could be read is still here.{' '}
+                  {copyFailed
+                    ? 'The previous data could not be copied on this device, so download a backup before making changes.'
+                    : 'A copy of the previous data was kept.'}
                 </p>
                 {hasCopy && (
                   <div className="flex gap-2">
                     <button type="button" className={`${btnSecondary} flex-1`} onClick={downloadCopy}>Download recovered copy</button>
-                    <button type="button" className={`${btnSecondary} flex-1`} onClick={restoreCopy}>Restore recovered copy</button>
+                    <button type="button" className={`${btnSecondary} flex-1`} onClick={() => setConfirmRestore(true)}>Restore recovered copy</button>
+                  </div>
+                )}
+                {hasCopy && confirmRestore && (
+                  <div className="space-y-2 rounded-xl border border-[#E7C7B4] bg-white px-3 py-3" role="group" aria-label="Confirm restore">
+                    <p>Restoring merges the recovered copy back in. Items you deleted after that copy was kept will come back.</p>
+                    <div className="flex gap-2">
+                      <button type="button" className={`${btnSecondary} flex-1`} onClick={() => setConfirmRestore(false)}>Cancel</button>
+                      <button type="button" className={`${btnSecondary} flex-1`} onClick={restoreCopy}>Restore anyway</button>
+                    </div>
                   </div>
                 )}
               </div>
