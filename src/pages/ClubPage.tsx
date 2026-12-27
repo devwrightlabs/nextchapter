@@ -7,9 +7,11 @@ import {
   buildIcs,
   cleanText,
   createClub,
+  copyClubWithNewIds,
   currentCycle,
   ensureUpcoming,
   formatMeeting,
+  highestNoteChapter,
   intIn,
   isLocalDateTime,
   memberName,
@@ -24,13 +26,13 @@ import {
   type Cycle,
   type Progress,
 } from '../utils/model';
-import { buildClubUrl, decodeClubShare, readHashParam } from '../utils/shareLinks';
+import { createClubLink, decodeClubShare, exportBackup, readHashParam } from '../utils/shareLinks';
 import type { PiUser } from '../utils/piSdk';
 
 interface Props {
   user: PiUser | null;
   data: AppData;
-  onChange: (d: AppData) => void;
+  onChange: (d: AppData) => boolean;
 }
 
 export function downloadText(filename: string, text: string, type: string) {
@@ -103,7 +105,7 @@ function CycleCard({ club, cycle, highlight }: { club: Club; cycle: Cycle; highl
   );
 }
 
-function SharedClubView({ club, canSave, data, onChange }: { club: Club; canSave: boolean; data: AppData; onChange: (d: AppData) => void }) {
+function SharedClubView({ club, canSave, data, onChange }: { club: Club; canSave: boolean; data: AppData; onChange: (d: AppData) => boolean }) {
   const current = currentCycle(club);
   const [saved, setSaved] = useState<string | null>(null);
   const pulse = current ? progressPulse(current, club) : null;
@@ -111,8 +113,11 @@ function SharedClubView({ club, canSave, data, onChange }: { club: Club; canSave
 
   function saveCopy() {
     if (data.clubs.length >= LIMITS.clubs) return setSaved('You already have the maximum number of clubs on this device.');
-    const copy: Club = { ...club, id: newId('club') };
-    onChange({ ...data, clubs: [...data.clubs, copy] });
+    const copy = copyClubWithNewIds(club);
+    if (!onChange({ ...data, clubs: [...data.clubs, copy] })) {
+      setSaved(null);
+      return;
+    }
     setSaved(`Saved a copy of ${club.name} to this device.`);
   }
 
@@ -165,13 +170,13 @@ function SharedClubView({ club, canSave, data, onChange }: { club: Club; canSave
   );
 }
 
-function MyClubs({ data, onChange }: { data: AppData; onChange: (d: AppData) => void }) {
+function MyClubs({ data, onChange }: { data: AppData; onChange: (d: AppData) => boolean }) {
   const [activeId, setActiveId] = useState<string | null>(data.clubs[0]?.id ?? null);
   const [creating, setCreating] = useState(data.clubs.length === 0);
   const club = data.clubs.find((c) => c.id === activeId) ?? data.clubs[0] ?? null;
 
-  function saveClub(next: Club) {
-    onChange({ ...data, clubs: data.clubs.map((c) => (c.id === next.id ? next : c)) });
+  function saveClub(next: Club): boolean {
+    return onChange({ ...data, clubs: data.clubs.map((c) => (c.id === next.id ? next : c)) });
   }
 
   return (
@@ -195,7 +200,7 @@ function MyClubs({ data, onChange }: { data: AppData; onChange: (d: AppData) => 
         <CreateClubForm
           onCancel={data.clubs.length ? () => setCreating(false) : undefined}
           onCreate={(c) => {
-            onChange({ ...data, clubs: [...data.clubs, c] });
+            if (!onChange({ ...data, clubs: [...data.clubs, c] })) return;
             setActiveId(c.id);
             setCreating(false);
           }}
@@ -253,7 +258,7 @@ function CreateClubForm({ onCreate, onCancel, full }: { onCreate: (c: Club) => v
   );
 }
 
-function ClubDashboard({ club, onSave }: { club: Club; onSave: (c: Club) => void }) {
+function ClubDashboard({ club, onSave }: { club: Club; onSave: (c: Club) => boolean }) {
   const current = currentCycle(club);
   const [success, setSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -265,18 +270,29 @@ function ClubDashboard({ club, onSave }: { club: Club; onSave: (c: Club) => void
   const pulse = progressPulse(current, club);
   const upcoming = upcomingCycles(club, 3);
 
-  function updateCycle(id: string, fn: (c: Cycle) => Cycle) {
-    onSave({ ...club, cycles: club.cycles.map((c) => (c.id === id ? fn(c) : c)) });
+  const [tooLarge, setTooLarge] = useState(false);
+
+  function updateCycle(id: string, fn: (c: Cycle) => Cycle): boolean {
+    return onSave({ ...club, cycles: club.cycles.map((c) => (c.id === id ? fn(c) : c)) });
   }
 
   async function copyLink() {
-    const url = buildClubUrl(window.location.origin, club);
-    setLink(url);
+    setError(null);
+    setSuccess(null);
+    setTooLarge(false);
+    const built = createClubLink(window.location.origin, club);
+    if (!built.ok) {
+      setLink(null);
+      setTooLarge(true);
+      setError(built.error);
+      return;
+    }
+    setLink(built.url);
     try {
-      await navigator.clipboard.writeText(url);
-      setSuccess('Club link copied. Anyone with it can view the schedule.');
+      await navigator.clipboard.writeText(built.url);
+      setSuccess('Club link copied. Anyone with it can view the schedule and read the discussion notes. Individual progress and ballot votes are not included.');
     } catch {
-      setSuccess('Club link ready below. Copy it to share.');
+      setSuccess('Club link ready below. Copy it to share. It includes discussion notes, which anyone who decodes the link can read.');
     }
   }
 
@@ -313,6 +329,19 @@ function ClubDashboard({ club, onSave }: { club: Club; onSave: (c: Club) => void
           </button>
           <button type="button" className={btnSecondary} onClick={copyLink}>Share club link</button>
         </div>
+        <p className="mt-2 text-xs leading-relaxed text-[#5B4E6B]">
+          Before you share: the link includes the schedule and discussion notes. Anyone who opens or decodes the link can read those notes. Individual progress and ballot votes are not included.
+        </p>
+        {tooLarge && (
+          <button
+            type="button"
+            className={`${btnSecondary} mt-2 w-full`}
+            onClick={() => {
+              downloadText(`${safeFilename(club.name)}-backup.json`, exportBackup({ v: 1, shelf: [], clubs: [club], bookmarks: {} }), 'application/json');
+              setSuccess('Backup file downloaded. Send the file instead of a link.');
+            }}
+          >Download backup file instead</button>
+        )}
         {link && (
           <label className={`${labelCls} mt-2 block`}>Club link
             <input className={inputCls} readOnly value={link} onFocus={(e) => e.currentTarget.select()} />
@@ -347,7 +376,11 @@ function ClubDashboard({ club, onSave }: { club: Club; onSave: (c: Club) => void
               cycle={current}
               onCancel={() => setClosing(false)}
               onDone={(next, message) => {
-                onSave(next);
+                if (!onSave(next)) {
+                  setSuccess(null);
+                  setError('This device could not save the closing block. Nothing was changed.');
+                  return;
+                }
                 setClosing(false);
                 setSuccess(message);
               }}
@@ -371,7 +404,7 @@ function ClubDashboard({ club, onSave }: { club: Club; onSave: (c: Club) => void
 function BookPicker({ club, cycle, onUpdate, onMessage, onError }: {
   club: Club;
   cycle: Cycle;
-  onUpdate: (fn: (c: Cycle) => Cycle) => void;
+  onUpdate: (fn: (c: Cycle) => Cycle) => boolean;
   onMessage: (m: string | null) => void;
   onError: (m: string | null) => void;
 }) {
@@ -397,7 +430,16 @@ function BookPicker({ club, cycle, onUpdate, onMessage, onError }: {
     if (!t) return onError('Add the title the chooser picked.');
     if (a === null) return onError('Author is too long.');
     if (p === null || c === null) return onError('Pages and chapters must be whole numbers.');
-    onUpdate((cy) => ({ ...cy, title: t, author: a, pages: p, chapters: c }));
+    const highest = highestNoteChapter(cycle);
+    if (c > 0 && highest > c) {
+      return onError(
+        `This cycle has notes tied to chapter ${highest}. Keep at least ${highest} chapters, or move those notes to an earlier chapter first. Nothing was changed.`
+      );
+    }
+    if (!onUpdate((cy) => ({ ...cy, title: t, author: a, pages: p, chapters: c }))) {
+      onMessage(null);
+      return onError('This device could not save the book. Nothing was changed.');
+    }
     onMessage(`Cycle ${cycle.number} book set to “${t}”.`);
   }
 
@@ -406,7 +448,10 @@ function BookPicker({ club, cycle, onUpdate, onMessage, onError }: {
     const titles = ballotTitles.map((t) => cleanText(t, LIMITS.title)).filter((t): t is string => Boolean(t));
     if (titles.length < 2) return onError('Add two or three titles the chooser can defend.');
     if (new Set(titles.map((t) => t.toLowerCase())).size !== titles.length) return onError('Ballot titles must be different.');
-    onUpdate((cy) => ({ ...cy, ballot: { titles, votes: {}, closed: false, winner: null, tieBrokenByChooser: false } }));
+    if (!onUpdate((cy) => ({ ...cy, ballot: { titles, votes: {}, closed: false, winner: null, tieBrokenByChooser: false } }))) {
+      onMessage(null);
+      return onError('This device could not save the ballot. Nothing was changed.');
+    }
     onMessage('Ballot opened. Record each member’s ranked picks.');
   }
 
@@ -425,11 +470,14 @@ function BookPicker({ club, cycle, onUpdate, onMessage, onError }: {
 
   function chooseWinner(idx: number, byChooser: boolean) {
     if (!ballot) return;
-    onUpdate((cy) => ({
+    if (!onUpdate((cy) => ({
       ...cy,
       title: ballot.titles[idx],
       ballot: { ...ballot, closed: true, winner: idx, tieBrokenByChooser: byChooser },
-    }));
+    }))) {
+      onMessage(null);
+      return onError('This device could not save the ballot result. Nothing was changed.');
+    }
     onMessage(`“${ballot.titles[idx]}” is the pick for cycle ${cycle.number}.`);
   }
 
@@ -453,7 +501,11 @@ function BookPicker({ club, cycle, onUpdate, onMessage, onError }: {
           className={`${btnSecondary} mt-5 shrink-0`}
           disabled={!swapTo}
           onClick={() => {
-            onUpdate((cy) => swapChooser(cy, swapTo, club));
+            if (!onUpdate((cy) => swapChooser(cy, swapTo, club))) {
+              onMessage(null);
+              onError('This device could not save the turn swap. Nothing was changed.');
+              return;
+            }
             onMessage(`${memberName(club, swapTo)} now picks for cycle ${cycle.number}.`);
             setSwapTo('');
           }}
@@ -512,9 +564,9 @@ function BookPicker({ club, cycle, onUpdate, onMessage, onError }: {
                 {club.members.map((m) => (
                   <div key={m.id} className="rounded-2xl border border-[#EDE6F3] p-2">
                     <p className="truncate text-xs font-bold">{m.name}</p>
-                    <div className="mt-1 grid grid-cols-2 gap-2">
-                      {[0, 1].map((rank) => (
-                        <label key={rank} className={labelCls}>{rank === 0 ? '1st' : '2nd'}
+                    <div className={`mt-1 grid gap-2 ${ballot.titles.length >= 3 ? 'grid-cols-3' : 'grid-cols-2'}`}>
+                      {(ballot.titles.length >= 3 ? [0, 1, 2] : [0, 1]).map((rank) => (
+                        <label key={rank} className={labelCls}>{rank === 0 ? '1st' : rank === 1 ? '2nd' : '3rd'}
                           <select
                             className={inputCls}
                             value={ballot.votes[m.id]?.[rank] ?? ''}
@@ -564,7 +616,7 @@ function ProgressPulse({ club, cycle, pulse, onUpdate }: {
   club: Club;
   cycle: Cycle;
   pulse: ReturnType<typeof progressPulse>;
-  onUpdate: (fn: (c: Cycle) => Cycle) => void;
+  onUpdate: (fn: (c: Cycle) => Cycle) => boolean;
 }) {
   const [open, setOpen] = useState(false);
   return (

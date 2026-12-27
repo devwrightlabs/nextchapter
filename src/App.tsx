@@ -10,7 +10,9 @@ import { SharePage } from './pages/SharePage';
 import { SupportPage } from './pages/SupportPage';
 import { NotFoundPage } from './pages/NotFoundPage';
 import { emptyData, type AppData } from './utils/model';
-import { loadData, loadPiUser, saveData, savePiUser } from './utils/store';
+import { loadData, loadPiUser, readRecoveredCopy, restoreRecoveredCopy, saveData, savePiUser } from './utils/store';
+import { downloadText } from './pages/ClubPage';
+import { btnSecondary } from './components/StateViews';
 import type { PiUser } from './utils/piSdk';
 
 export function App() {
@@ -18,6 +20,9 @@ export function App() {
   const [user, setUser] = useState<PiUser | null>(null);
   const [data, setData] = useState<AppData>(emptyData());
   const [recovered, setRecovered] = useState(false);
+  const [dropped, setDropped] = useState(0);
+  const [hasCopy, setHasCopy] = useState(false);
+  const [restoreNote, setRestoreNote] = useState<string | null>(null);
   const [saveError, setSaveError] = useState(false);
 
   useEffect(() => {
@@ -25,12 +30,38 @@ export function App() {
     const loaded = loadData();
     setData(loaded.data);
     setRecovered(loaded.recovered);
+    setDropped(loaded.dropped);
+    setHasCopy(loaded.hasRecoveredCopy);
     setReady(true);
   }, []);
 
-  function updateData(next: AppData) {
-    setData(next);
-    setSaveError(!saveData(next));
+  function updateData(next: AppData): boolean {
+    const ok = saveData(next);
+    if (ok) setData(next);
+    setSaveError(!ok);
+    return ok;
+  }
+
+  function downloadCopy() {
+    const raw = readRecoveredCopy();
+    if (!raw) return;
+    downloadText('nextchapter-recovered-copy.json', raw, 'application/json');
+  }
+
+  function restoreCopy() {
+    const restored = restoreRecoveredCopy();
+    if (!restored) {
+      setRestoreNote('The recovered copy could not be restored. Download it instead.');
+      return;
+    }
+    setData(restored.data);
+    setRecovered(false);
+    setHasCopy(true);
+    setRestoreNote(
+      restored.dropped
+        ? `Restored the recovered copy. ${restored.dropped} unreadable record${restored.dropped === 1 ? '' : 's'} could not be kept.`
+        : 'Restored the recovered copy.'
+    );
   }
 
   function handleSignedIn(next: PiUser) {
@@ -46,9 +77,27 @@ export function App() {
         ) : (
           <>
             {recovered && (
-              <p className="mb-3 rounded-2xl border border-[#E7C7B4] bg-[#FFF8F4] px-3 py-3 text-sm text-[#8A3E22]" role="alert">
-                Saved data on this device could not be read, so NextChapter started fresh. A copy of the unreadable data was kept for support.
-              </p>
+              <div className="mb-3 space-y-2 rounded-2xl border border-[#E7C7B4] bg-[#FFF8F4] px-3 py-3 text-sm text-[#8A3E22]" role="alert">
+                <p>
+                  Some saved data on this device could not be read.
+                  {dropped > 0 ? ` ${dropped} unreadable record${dropped === 1 ? ' was' : 's were'} set aside.` : ''}
+                  {' '}Everything else that could be read is still here. A copy of the previous data was kept.
+                </p>
+                {hasCopy && (
+                  <div className="flex gap-2">
+                    <button type="button" className={`${btnSecondary} flex-1`} onClick={downloadCopy}>Download recovered copy</button>
+                    <button type="button" className={`${btnSecondary} flex-1`} onClick={restoreCopy}>Restore recovered copy</button>
+                  </div>
+                )}
+              </div>
+            )}
+            {!recovered && hasCopy && (
+              <div className="mb-3 flex gap-2">
+                <button type="button" className={`${btnSecondary} flex-1`} onClick={downloadCopy}>Download recovered copy</button>
+              </div>
+            )}
+            {restoreNote && (
+              <p className="mb-3 rounded-2xl border border-[#C9DDCB] bg-[#E7F3E9] px-3 py-3 text-sm font-semibold text-[#1F4D3A]" role="status">{restoreNote}</p>
             )}
             {saveError && (
               <p className="mb-3 rounded-2xl border border-[#E7C7B4] bg-[#FFF8F4] px-3 py-3 text-sm text-[#8A3E22]" role="alert">

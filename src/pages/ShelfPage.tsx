@@ -20,7 +20,7 @@ import type { PiUser } from '../utils/piSdk';
 interface Props {
   user: PiUser | null;
   data: AppData;
-  onChange: (d: AppData) => void;
+  onChange: (d: AppData) => boolean;
 }
 
 const STATUS_LABEL: Record<ShelfStatus, string> = { reading: 'Reading', want: 'Want to read', finished: 'Finished' };
@@ -41,7 +41,6 @@ export function ShelfPage({ user, data, onChange }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
   const [paceFor, setPaceFor] = useState<string | null>(null);
-  const [targets, setTargets] = useState<Record<string, string>>({});
   const [filter, setFilter] = useState<'all' | ShelfStatus>('all');
 
   if (!user) return <SignInGate what="your reading shelf" />;
@@ -66,9 +65,12 @@ export function ShelfPage({ user, data, onChange }: Props) {
       currentChapter: 0,
       status: 'reading',
       addedAt: new Date().toISOString(),
+      ...(finishBy ? { finishBy } : {}),
     };
-    onChange({ ...data, shelf: [book, ...data.shelf] });
-    if (finishBy) setTargets((prev) => ({ ...prev, [book.id]: finishBy }));
+    if (!onChange({ ...data, shelf: [book, ...data.shelf] })) {
+      setSuccess(null);
+      return setError('This device could not save the book. Nothing was changed.');
+    }
     setTitle('');
     setAuthor('');
     setPages('');
@@ -78,12 +80,15 @@ export function ShelfPage({ user, data, onChange }: Props) {
     setSuccess(`Added “${t}” to your shelf.`);
   }
 
-  function updateBook(id: string, patch: Partial<ShelfBook>) {
-    onChange({ ...data, shelf: data.shelf.map((b) => (b.id === id ? { ...b, ...patch } : b)) });
+  function updateBook(id: string, patch: Partial<ShelfBook>): boolean {
+    return onChange({ ...data, shelf: data.shelf.map((b) => (b.id === id ? { ...b, ...patch } : b)) });
   }
 
   function removeBook(id: string) {
-    onChange({ ...data, shelf: data.shelf.filter((b) => b.id !== id) });
+    if (!onChange({ ...data, shelf: data.shelf.filter((b) => b.id !== id) })) {
+      setSuccess(null);
+      return;
+    }
     setSuccess('Removed from your shelf.');
   }
 
@@ -159,7 +164,7 @@ export function ShelfPage({ user, data, onChange }: Props) {
         <ul className="space-y-3">
           {books.map((b) => {
             const pct = b.pages ? Math.round((b.currentPage / b.pages) * 100) : b.status === 'finished' ? 100 : 0;
-            const target = targets[b.id] ?? '';
+            const target = b.finishBy ?? '';
             const plan = target ? planPace({ pages: b.pages, chapters: b.chapters, currentPage: b.currentPage, startDate: today, meetingDate: target }) : null;
             return (
               <li key={b.id} className="rounded-3xl border border-[#E1D7EA] bg-white p-4">
@@ -224,7 +229,10 @@ export function ShelfPage({ user, data, onChange }: Props) {
                       className={inputCls}
                       type="date"
                       value={target}
-                      onChange={(e) => setTargets((prev) => ({ ...prev, [b.id]: e.target.value }))}
+                      onChange={(e) => {
+                        const value = e.target.value;
+                        updateBook(b.id, { finishBy: value || undefined });
+                      }}
                     />
                   </label>
                   {!target ? (

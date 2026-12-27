@@ -26,9 +26,48 @@ export interface ClubSharePayload {
   club: Club;
 }
 
+export const SHARE_LINK_LIMIT = MAX_LINK_CHARS;
+
+/**
+ * Allowlisted share payload. Copies only schedule fields, member names, roles, and notes.
+ * Individual progress and ballot votes are never included, and unknown fields are dropped.
+ */
+export function toShareClub(club: Club): Club {
+  return {
+    id: club.id,
+    name: club.name,
+    createdAt: club.createdAt,
+    members: club.members.map((m) => ({ id: m.id, name: m.name })),
+    cycles: club.cycles.map((c) => ({
+      id: c.id,
+      number: c.number,
+      title: c.title,
+      author: c.author,
+      pages: c.pages,
+      chapters: c.chapters,
+      meetingAt: c.meetingAt,
+      chooserId: c.chooserId,
+      hostId: c.hostId,
+      leadId: c.leadId,
+      notes: c.notes.map((n) => ({ id: n.id, chapter: n.chapter, text: n.text, author: n.author, createdAt: n.createdAt })),
+      progress: {},
+      ballot: c.ballot
+        ? {
+            titles: [...c.ballot.titles],
+            votes: {},
+            closed: c.ballot.closed,
+            winner: c.ballot.winner,
+            tieBrokenByChooser: c.ballot.tieBrokenByChooser,
+          }
+        : null,
+      closedAt: c.closedAt,
+    })),
+  };
+}
+
 /** Shared club links carry the schedule and notes. Notes stay behind the recipient's own spoiler curtain. */
 export function encodeClubShare(club: Club): string {
-  const payload: ClubSharePayload = { v: 1, kind: 'club', club };
+  const payload: ClubSharePayload = { v: 1, kind: 'club', club: toShareClub(club) };
   return toBase64Url(JSON.stringify(payload));
 }
 
@@ -39,7 +78,9 @@ export function decodeClubShare(raw: string | null | undefined): Club | null {
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
     const p = parsed as Record<string, unknown>;
     if (p.v !== 1 || p.kind !== 'club') return null;
-    return validateClub(p.club);
+    const club = validateClub(p.club);
+    // Older links may still carry progress or votes. Strip them before anything is shown or saved.
+    return club ? toShareClub(club) : null;
   } catch {
     return null;
   }
@@ -47,6 +88,23 @@ export function decodeClubShare(raw: string | null | undefined): Club | null {
 
 export function buildClubUrl(origin: string, club: Club): string {
   return `${origin.replace(/\/$/, '')}/club#c=${encodeClubShare(club)}`;
+}
+
+export type ClubLinkResult =
+  | { ok: true; url: string }
+  | { ok: false; error: string; chars: number };
+
+/** Build a share link, refusing links longer than the 16,000-character limit the decoder accepts. */
+export function createClubLink(origin: string, club: Club): ClubLinkResult {
+  const encoded = encodeClubShare(club);
+  if (encoded.length > MAX_LINK_CHARS) {
+    return {
+      ok: false,
+      chars: encoded.length,
+      error: 'This club is too large for a share link. Download a backup file and send that instead.',
+    };
+  }
+  return { ok: true, url: `${origin.replace(/\/$/, '')}/club#c=${encoded}` };
 }
 
 export function readHashParam(hash: string, key: string): string | null {

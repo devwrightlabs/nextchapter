@@ -3,14 +3,14 @@ import { Link } from 'react-router-dom';
 import QRCode from 'qrcode';
 import { EmptyState, SignInGate, SuccessBanner, btnPrimary, btnSecondary, inputCls, labelCls } from '../components/StateViews';
 import { buildIcs, sortedCycles, type AppData } from '../utils/model';
-import { buildClubUrl, exportBackup, parseImport } from '../utils/shareLinks';
+import { createClubLink, exportBackup, parseImport } from '../utils/shareLinks';
 import { downloadText } from './ClubPage';
 import type { PiUser } from '../utils/piSdk';
 
 interface Props {
   user: PiUser | null;
   data: AppData;
-  onChange: (d: AppData) => void;
+  onChange: (d: AppData) => boolean;
 }
 
 export function SharePage({ user, data, onChange }: Props) {
@@ -20,6 +20,7 @@ export function SharePage({ user, data, onChange }: Props) {
   const [success, setSuccess] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<AppData | null>(null);
+  const [tooLarge, setTooLarge] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
 
   if (!user) return <SignInGate what="sharing and backups" />;
@@ -28,7 +29,16 @@ export function SharePage({ user, data, onChange }: Props) {
   async function makeLink() {
     if (!club) return;
     setError(null);
-    const url = buildClubUrl(window.location.origin, club);
+    const built = createClubLink(window.location.origin, club);
+    if (!built.ok) {
+      setLink(null);
+      setQr(null);
+      setTooLarge(true);
+      setError(built.error);
+      return;
+    }
+    setTooLarge(false);
+    const url = built.url;
     setLink(url);
     try {
       const img = await QRCode.toDataURL(url, { margin: 1, width: 240, errorCorrectionLevel: 'L' });
@@ -79,7 +89,20 @@ export function SharePage({ user, data, onChange }: Props) {
             </label>
           )}
           <h2 className="break-words text-base font-bold">{club.name} link</h2>
+          <p className="text-xs leading-relaxed text-[#5B4E6B]">
+            Before you share: the link includes the schedule and discussion notes. Anyone who opens or decodes the link can read those notes. Individual progress and ballot votes are not included.
+          </p>
           <button type="button" onClick={makeLink} className={`${btnPrimary} w-full`}>Create share link and QR card</button>
+          {tooLarge && (
+            <button
+              type="button"
+              className={`${btnSecondary} w-full`}
+              onClick={() => {
+                downloadText(`${club.name.replace(/[^A-Za-z0-9]+/g, '-') || 'club'}-backup.json`, exportBackup({ v: 1, shelf: [], clubs: [club], bookmarks: {} }), 'application/json');
+                setSuccess('Backup file downloaded. Send the file instead of a link.');
+              }}
+            >Download backup file instead</button>
+          )}
           {link && (
             <>
               <label className={labelCls}>Share link
@@ -149,7 +172,11 @@ export function SharePage({ user, data, onChange }: Props) {
                 type="button"
                 className={`${btnPrimary} flex-1`}
                 onClick={() => {
-                  onChange(pending);
+                  if (!onChange(pending)) {
+                    setSuccess(null);
+                    setError('This device could not save the imported backup. Nothing was changed.');
+                    return;
+                  }
                   setPending(null);
                   setSuccess('Backup imported.');
                 }}

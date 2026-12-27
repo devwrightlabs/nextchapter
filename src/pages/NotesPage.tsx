@@ -20,7 +20,7 @@ import type { PiUser } from '../utils/piSdk';
 interface Props {
   user: PiUser | null;
   data: AppData;
-  onChange: (d: AppData) => void;
+  onChange: (d: AppData) => boolean;
 }
 
 function chapterLabel(ch: number): string {
@@ -71,8 +71,8 @@ function NotesForCycle({ club, cycle, clubs, onSelectClub, bookmark, onBookmark,
   clubs: Club[];
   onSelectClub: (id: string) => void;
   bookmark: number;
-  onBookmark: (n: number) => void;
-  onNotes: (notes: Note[]) => void;
+  onBookmark: (n: number) => boolean;
+  onNotes: (notes: Note[]) => boolean;
 }) {
   const [revealed, setRevealed] = useState<Record<string, boolean>>({});
   const [text, setText] = useState('');
@@ -93,7 +93,9 @@ function NotesForCycle({ club, cycle, clubs, onSelectClub, bookmark, onBookmark,
     if (!t) return setError('Write a note or question (up to 600 characters).');
     if (ch === null) return setError(`Chapter must be a whole number from 0 to ${maxChapter}.`);
     if (cycle.notes.length >= LIMITS.notes) return setError('This cycle already has the maximum number of notes.');
-    onNotes([...cycle.notes, { id: newId('nt'), chapter: ch, text: t, author: memberName(club, cycle.leadId), createdAt: new Date().toISOString() }]);
+    if (!onNotes([...cycle.notes, { id: newId('nt'), chapter: ch, text: t, author: memberName(club, cycle.leadId), createdAt: new Date().toISOString() }])) {
+      return setError('This device could not save the note. Nothing was changed.');
+    }
     setText('');
     setSuccess(`Note saved under ${chapterLabel(ch).toLowerCase()}.`);
   }
@@ -185,7 +187,14 @@ function NotesForCycle({ club, cycle, clubs, onSelectClub, bookmark, onBookmark,
                         )}
                         <button
                           type="button"
-                          onClick={() => { onNotes(cycle.notes.filter((x) => x.id !== n.id)); setSuccess('Note removed.'); }}
+                          onClick={() => {
+                            if (!onNotes(cycle.notes.filter((x) => x.id !== n.id))) {
+                              setSuccess(null);
+                              setError('This device could not remove the note. Nothing was changed.');
+                              return;
+                            }
+                            setSuccess('Note removed.');
+                          }}
                           className={`${btnSecondary} px-3 text-xs`}
                           aria-label={`Delete note from ${chapterLabel(n.chapter).toLowerCase()}`}
                         >Delete</button>

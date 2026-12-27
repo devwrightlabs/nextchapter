@@ -22,7 +22,10 @@ import {
   type Ballot,
 } from '../utils/model.ts';
 import { buildClubUrl, decodeClubShare, encodeClubShare, parseImport } from '../utils/shareLinks.ts';
-import { getPiInitConfig, isPiSandbox } from '../utils/piSdk.ts';
+import { getPiInitConfig, isPiSandbox, signInWithPi } from '../utils/piSdk.ts';
+import { copyClubWithNewIds, salvageAppData } from '../utils/model.ts';
+import { loadData, saveData, restoreRecoveredCopy, readRecoveredCopy } from '../utils/store.ts';
+import { createClubLink, toShareClub } from '../utils/shareLinks.ts';
 import { SAMPLE_CLUB } from '../data/sampleClub.ts';
 import worker from '../../pages/_worker.js';
 
@@ -153,9 +156,15 @@ describe('validation of stored, imported, and shared data', () => {
     assert.ok(validateAppData(emptyData()));
   });
 
-  it('round-trips a shared club link', () => {
+  it('round-trips a shared club link without individual progress or votes', () => {
     const enc = encodeClubShare(SAMPLE_CLUB);
-    assert.deepEqual(decodeClubShare(enc), SAMPLE_CLUB);
+    const decoded = decodeClubShare(enc);
+    assert.ok(decoded);
+    assert.equal(decoded!.name, SAMPLE_CLUB.name);
+    assert.deepEqual(decoded!.cycles[0].notes, SAMPLE_CLUB.cycles[0].notes);
+    assert.deepEqual(decoded!.cycles[0].progress, {});
+    assert.deepEqual(decoded!.cycles[1].ballot?.votes, {});
+    assert.deepEqual(decoded!.cycles[1].ballot?.titles, SAMPLE_CLUB.cycles[1].ballot?.titles);
     assert.ok(buildClubUrl('https://example.test/', SAMPLE_CLUB).startsWith('https://example.test/club#c='));
   });
 
@@ -182,8 +191,11 @@ describe('validation of stored, imported, and shared data', () => {
     longNote.cycles[0].notes[0].text = 'x'.repeat(601);
     assert.equal(validateClub(longNote), null);
     const badChapter = structuredClone(SAMPLE_CLUB);
-    badChapter.cycles[0].notes[0].chapter = 99;
+    badChapter.cycles[0].notes[0].chapter = 501;
     assert.equal(validateClub(badChapter), null);
+    const pastCount = structuredClone(SAMPLE_CLUB);
+    pastCount.cycles[0].chapters = 3;
+    assert.ok(validateClub(pastCount), 'notes past a lowered chapter count stay readable');
     const tooMany = structuredClone(SAMPLE_CLUB);
     tooMany.members = Array.from({ length: 13 }, (_, i) => ({ id: 'x' + i, name: 'M' + i }));
     assert.equal(validateClub(tooMany), null);
@@ -293,5 +305,170 @@ describe('worker headers, routes, and Pi auth', () => {
     } finally {
       globalThis.fetch = original;
     }
+  });
+});
+
+function memoryStorage() {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
+    setItem: (k: string, v: string) => { map.set(k, String(v)); },
+    removeItem: (k: string) => { map.delete(k); },
+    clear: () => map.clear(),
+    key: (i: number) => [...map.keys()][i] ?? null,
+    get length() { return map.size; },
+  };
+}
+
+describe('saved data survives a lower chapter count and partial corruption', () => {
+  it('keeps the club, notes, and shelf after the chapter count is lowered and the app reloads', () => {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    const c = club();
+    const cycle = c.cycles[0];
+    cycle.chapters = 12;
+    cycle.notes = [{ id: 'nt1', chapter: 8, text: 'A late chapter question', author: 'Amara', createdAt: '2026-12-20T12:00:00.000Z' }];
+    const shelf = [{ id: 'bk1', title: 'The Time Machine', author: 'H. G. Wells', pages: 118, chapters: 12, currentPage: 10, currentChapter: 2, status: 'reading' as const, addedAt: '2026-12-20T12:00:00.000Z', finishBy: '2027-01-12' }];
+    assert.equal(saveData({ v: 1, shelf, clubs: [c], bookmarks: { [cycle.id]: 2 } }), true);
+
+    // Simulate the old bug: a lower chapter count was saved while a note still points past it.
+    const stored = JSON.parse(localStorage.getItem('nextchapter.data.v1')!);
+    stored.clubs[0].cycles[0].chapters = 4;
+    localStorage.setItem('nextchapter.data.v1', JSON.stringify(stored));
+
+    const loaded = loadData();
+    assert.equal(loaded.recovered, false);
+    assert.equal(loaded.data.clubs.length, 1);
+    assert.equal(loaded.data.shelf.length, 1);
+    assert.equal(loaded.data.shelf[0].finishBy, '2027-01-12');
+    assert.equal(loaded.data.clubs[0].cycles[0].notes[0].chapter, 8);
+    assert.equal(loaded.data.clubs[0].cycles[0].chapters, 4);
+  });
+
+  it('keeps valid records when one stored record is invalid, and keeps a recoverable copy', () => {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    const good = club();
+    const shelf = [{ id: 'bk1', title: 'Kept book', author: '', pages: 100, chapters: 10, currentPage: 1, currentChapter: 1, status: 'reading', addedAt: '2026-12-20T12:00:00.000Z' }];
+    const raw = JSON.stringify({
+      v: 1,
+      shelf: [...shelf, { id: 'bad', title: '', status: 'lost' }],
+      clubs: [good, { id: 'broken' }],
+      bookmarks: { [good.cycles[0].id]: 1, bad: 'nope' },
+    });
+    localStorage.setItem('nextchapter.data.v1', raw);
+    const loaded = loadData();
+    assert.equal(loaded.recovered, true);
+    assert.equal(loaded.data.shelf.length, 1);
+    assert.equal(loaded.data.shelf[0].title, 'Kept book');
+    assert.equal(loaded.data.clubs.length, 1);
+    assert.equal(loaded.data.clubs[0].name, good.name);
+    assert.equal(localStorage.getItem('nextchapter.data.v1'), raw, 'loading must not overwrite the stored data');
+    assert.equal(readRecoveredCopy(), raw);
+
+    const restored = restoreRecoveredCopy();
+    assert.ok(restored);
+    assert.equal(restored!.data.shelf.length, 1);
+    assert.equal(restored!.data.clubs.length, 1);
+    assert.equal(readRecoveredCopy(), raw);
+  });
+
+  it('refuses to save invalid data over what is already stored', () => {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    const c = club();
+    assert.equal(saveData({ v: 1, shelf: [], clubs: [c], bookmarks: {} }), true);
+    const before = localStorage.getItem('nextchapter.data.v1');
+    assert.equal(saveData({ v: 1, shelf: 'oops', clubs: [] } as never), false);
+    assert.equal(localStorage.getItem('nextchapter.data.v1'), before);
+  });
+
+  it('salvages valid notes when another note in the same cycle is invalid', () => {
+    const c = club();
+    c.cycles[0].notes = [
+      { id: 'ok', chapter: 1, text: 'Keep me', author: 'Amara', createdAt: '2026-12-20T12:00:00.000Z' },
+      { id: 'bad', chapter: 1, text: '', author: 'Amara', createdAt: '2026-12-20T12:00:00.000Z' },
+    ];
+    const salvaged = salvageAppData({ v: 1, shelf: [], clubs: [c], bookmarks: {} });
+    assert.equal(salvaged.data.clubs.length, 1);
+    assert.deepEqual(salvaged.data.clubs[0].cycles[0].notes.map((n) => n.id), ['ok']);
+  });
+});
+
+describe('share link privacy and size', () => {
+  it('decoded share links contain no individual progress or votes', () => {
+    const decoded = decodeClubShare(encodeClubShare(SAMPLE_CLUB));
+    assert.ok(decoded);
+    const json = JSON.stringify(decoded);
+    for (const cycle of decoded!.cycles) {
+      assert.deepEqual(cycle.progress, {});
+      if (cycle.ballot) assert.deepEqual(cycle.ballot.votes, {});
+    }
+    assert.equal(json.includes('finished'), false);
+    assert.equal(json.includes('halfway'), false);
+    assert.ok(decoded!.cycles[0].notes.length > 0, 'notes are still included');
+
+    // An older link that embedded the whole club is stripped on decode too.
+    const legacy = Buffer.from(JSON.stringify({ v: 1, kind: 'club', club: SAMPLE_CLUB })).toString('base64url');
+    const fromLegacy = decodeClubShare(legacy);
+    assert.ok(fromLegacy);
+    assert.deepEqual(fromLegacy!.cycles[0].progress, {});
+    assert.deepEqual(fromLegacy!.cycles[1].ballot?.votes, {});
+    assert.deepEqual(toShareClub(SAMPLE_CLUB).cycles[0].progress, {});
+  });
+
+  it('refuses a share link longer than 16,000 characters', () => {
+    const c = club();
+    c.cycles[0].notes = Array.from({ length: 80 }, (_, i) => ({
+      id: 'n' + i,
+      chapter: 1,
+      text: 'x'.repeat(600),
+      author: 'Amara',
+      createdAt: '2026-12-20T12:00:00.000Z',
+    }));
+    const result = createClubLink('https://example.test', c);
+    assert.equal(result.ok, false);
+    const small = createClubLink('https://example.test', club());
+    assert.equal(small.ok, true);
+  });
+
+  it('gives a copied club fresh cycle ids', () => {
+    const copy = copyClubWithNewIds(SAMPLE_CLUB);
+    assert.notEqual(copy.id, SAMPLE_CLUB.id);
+    const original = new Set(SAMPLE_CLUB.cycles.map((c) => c.id));
+    for (const cycle of copy.cycles) assert.equal(original.has(cycle.id), false);
+    assert.equal(new Set(copy.cycles.map((c) => c.id)).size, copy.cycles.length);
+  });
+});
+
+describe('Pi sign-in fails closed', () => {
+  async function attempt(fetchImpl: typeof fetch) {
+    const original = globalThis.fetch;
+    globalThis.fetch = fetchImpl;
+    (globalThis as unknown as { window: unknown }).window = {
+      Pi: {
+        init: () => {},
+        authenticate: async () => ({ user: { uid: 'sdk-user', username: 'sdkname' }, accessToken: 'token' }),
+      },
+      setTimeout: (fn: () => void, ms: number) => setTimeout(fn, ms),
+      location: { hostname: 'nextchapter.test' },
+    };
+    try {
+      return await signInWithPi();
+    } finally {
+      globalThis.fetch = original;
+    }
+  }
+
+  it('rejects sign-in when verification is unavailable', async () => {
+    await assert.rejects(() => attempt(async () => { throw new Error('offline'); }), /could not be verified/);
+    await assert.rejects(() => attempt(async () => new Response('missing', { status: 404 })), /could not be verified/);
+    await assert.rejects(() => attempt(async () => new Response('no', { status: 405 })), /could not be verified/);
+  });
+
+  it('accepts only the server-verified user', async () => {
+    const res = await attempt(async () => new Response(JSON.stringify({ verified: true, user: { uid: 'server-user', username: 'servername' } }), { status: 200, headers: { 'content-type': 'application/json' } }));
+    assert.deepEqual(res.user, { uid: 'server-user', username: 'servername' });
+    await assert.rejects(() => attempt(async () => new Response(JSON.stringify({ verified: false }), { status: 401 })), /could not verify/);
   });
 });

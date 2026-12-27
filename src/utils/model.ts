@@ -59,6 +59,8 @@ export interface ShelfBook {
   currentChapter: number;
   status: ShelfStatus;
   addedAt: string;
+  /** Pace planner "Finish by" date (YYYY-MM-DD), saved on the device. */
+  finishBy?: string;
 }
 
 export interface AppData {
@@ -155,7 +157,10 @@ function validateMember(v: unknown): Member | null {
 
 function validateNote(v: unknown, chapters: number): Note | null {
   if (!isRecord(v) || !isId(v.id)) return null;
-  const chapter = intIn(v.chapter, 0, chapters > 0 ? chapters : LIMITS.chapters);
+  // Notes may sit past the book's chapter count (for example after the count was lowered).
+  // Rejecting them used to invalidate the whole saved state, so only the absolute limit applies.
+  void chapters;
+  const chapter = intIn(v.chapter, 0, LIMITS.chapters);
   const text = cleanText(v.text, LIMITS.note);
   const author = optionalText(v.author, LIMITS.name);
   if (chapter === null || !text || author === null) return null;
@@ -281,6 +286,11 @@ function validateShelfBook(v: unknown): ShelfBook | null {
   if (!title || author === null || pages === null || chapters === null || currentPage === null || currentChapter === null) return null;
   if (!SHELF.includes(v.status as ShelfStatus)) return null;
   if (!isIsoStamp(v.addedAt)) return null;
+  let finishBy: string | undefined;
+  if (v.finishBy !== undefined && v.finishBy !== null && v.finishBy !== '') {
+    if (!isIsoDate(v.finishBy)) return null;
+    finishBy = v.finishBy;
+  }
   return {
     id: v.id,
     title,
@@ -291,6 +301,7 @@ function validateShelfBook(v: unknown): ShelfBook | null {
     currentChapter: chapters > 0 ? Math.min(currentChapter, chapters) : currentChapter,
     status: v.status as ShelfStatus,
     addedAt: v.addedAt as string,
+    ...(finishBy ? { finishBy } : {}),
   };
 }
 
@@ -325,6 +336,130 @@ export function validateAppData(v: unknown): AppData | null {
     }
   }
   return { v: 1, shelf, clubs, bookmarks };
+}
+
+export interface SalvageResult {
+  data: AppData;
+  /** How many stored records were dropped because they were invalid. */
+  dropped: number;
+}
+
+/**
+ * Best-effort recovery for stored data that fails strict validation.
+ * Keeps every shelf book, club, cycle, note, and bookmark that is valid on its own,
+ * and drops only the invalid records, so one bad record never wipes the rest.
+ */
+export function salvageAppData(v: unknown): SalvageResult {
+  if (!isRecord(v) || v.v !== 1) return { data: emptyData(), dropped: 1 };
+  let dropped = 0;
+
+  const shelf: ShelfBook[] = [];
+  const bookIds = new Set<string>();
+  if (Array.isArray(v.shelf)) {
+    for (const raw of v.shelf) {
+      let book = validateShelfBook(raw);
+      if (!book && isRecord(raw) && raw.finishBy !== undefined) {
+        // A bad pace date should not cost the reader the book itself.
+        const { finishBy: _bad, ...rest } = raw;
+        book = validateShelfBook(rest);
+      }
+      if (!book || bookIds.has(book.id) || shelf.length >= LIMITS.shelf) {
+        dropped += 1;
+        continue;
+      }
+      bookIds.add(book.id);
+      shelf.push(book);
+    }
+  } else if (v.shelf !== undefined) dropped += 1;
+
+  const clubs: Club[] = [];
+  const clubIds = new Set<string>();
+  if (Array.isArray(v.clubs)) {
+    for (const raw of v.clubs) {
+      const club = validateClub(raw) ?? salvageClub(raw);
+      if (!club || clubIds.has(club.id) || clubs.length >= LIMITS.clubs) {
+        dropped += 1;
+        continue;
+      }
+      clubIds.add(club.id);
+      clubs.push(club);
+    }
+  } else if (v.clubs !== undefined) dropped += 1;
+
+  const bookmarks: Record<string, number> = {};
+  if (isRecord(v.bookmarks)) {
+    for (const [k, val] of Object.entries(v.bookmarks)) {
+      const n = intIn(val, 0, LIMITS.chapters);
+      if (!isId(k) || n === null) {
+        dropped += 1;
+        continue;
+      }
+      bookmarks[k] = n;
+    }
+  } else if (v.bookmarks !== undefined) dropped += 1;
+
+  return { data: { v: 1, shelf, clubs, bookmarks }, dropped };
+}
+
+function salvageClub(v: unknown): Club | null {
+  if (!isRecord(v) || !isId(v.id)) return null;
+  const name = cleanText(v.name, LIMITS.name);
+  if (!name || !Array.isArray(v.members)) return null;
+  const members: Member[] = [];
+  const ids = new Set<string>();
+  for (const m of v.members) {
+    const member = validateMember(m);
+    if (!member || ids.has(member.id) || members.length >= LIMITS.members) continue;
+    ids.add(member.id);
+    members.push(member);
+  }
+  if (members.length < 1 || !Array.isArray(v.cycles)) return null;
+  const cycles: Cycle[] = [];
+  const cycleIds = new Set<string>();
+  for (const raw of v.cycles) {
+    const cycle = validateCycle(raw, ids) ?? salvageCycle(raw, ids);
+    if (!cycle || cycleIds.has(cycle.id) || cycles.length >= LIMITS.cycles) continue;
+    cycleIds.add(cycle.id);
+    cycles.push(cycle);
+  }
+  const createdAt = isIsoStamp(v.createdAt) ? (v.createdAt as string) : new Date(0).toISOString();
+  return { id: v.id, name, members, cycles, createdAt };
+}
+
+function salvageCycle(v: unknown, memberIds: Set<string>): Cycle | null {
+  if (!isRecord(v) || !Array.isArray(v.notes)) return null;
+  const chapters = typeof v.chapters === 'number' ? v.chapters : 0;
+  const notes: Note[] = [];
+  const noteIds = new Set<string>();
+  for (const n of v.notes) {
+    const note = validateNote(n, chapters);
+    if (!note || noteIds.has(note.id) || notes.length >= LIMITS.notes) continue;
+    noteIds.add(note.id);
+    notes.push(note);
+  }
+  const progress: Record<string, unknown> = {};
+  if (isRecord(v.progress)) {
+    for (const [mid, p] of Object.entries(v.progress)) {
+      if (memberIds.has(mid) && PROGRESS.includes(p as Progress)) progress[mid] = p;
+    }
+  }
+  const repaired = { ...v, notes, progress, ballot: validateBallot(v.ballot, memberIds) === undefined ? null : v.ballot };
+  return validateCycle(repaired, memberIds);
+}
+
+/** Highest chapter any note in the cycle is tied to (0 when there are none). */
+export function highestNoteChapter(cycle: Pick<Cycle, 'notes'>): number {
+  return cycle.notes.reduce((max, n) => Math.max(max, n.chapter), 0);
+}
+
+/** Copy a club for saving from a share link, with fresh cycle ids so bookmarks never collide. */
+export function copyClubWithNewIds(club: Club): Club {
+  return {
+    ...club,
+    id: newId('club'),
+    members: club.members.map((m) => ({ ...m })),
+    cycles: club.cycles.map((c) => ({ ...c, id: newId('cy'), notes: c.notes.map((n) => ({ ...n })) })),
+  };
 }
 
 // ---------- dates ----------
