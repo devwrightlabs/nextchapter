@@ -164,6 +164,7 @@ export function loadData(): LoadResult {
   } catch {
     return { data: emptyData(), recovered: false, dropped: 0, hasRecoveredCopy: false };
   }
+  remember(ls, raw);
   if (!raw) return { data: emptyData(), recovered: false, dropped: 0, hasRecoveredCopy: listSavedCopies().length > 0 };
   const result = parseStored(raw);
   // Keep the original bytes. Do not replace the stored value with empty or partial data here.
@@ -171,18 +172,104 @@ export function loadData(): LoadResult {
   return { ...result, hasRecoveredCopy: listSavedCopies().length > 0, copyFailed };
 }
 
+export type SaveFailure =
+  /** Storage refused the write, for example because it is full. */
+  | 'storage'
+  /** Both saved-copy slots already hold other distinct damaged copies, so the damaged current data cannot be set aside. */
+  | 'copies-full'
+  /** The stored data was written by a newer version of the app. */
+  | 'newer-version'
+  /** Another tab changed the stored data and the two versions could not be merged safely. Nothing was written. */
+  | 'conflict'
+  /** The data to save was not valid. */
+  | 'invalid';
+
+export interface SaveResult {
+  ok: boolean;
+  /** The data that is now stored, including anything merged in from another tab. */
+  data: AppData;
+  failure?: SaveFailure;
+  /** True when another tab had saved since this tab last loaded or saved, and its changes were merged in. */
+  mergedFromOtherTab?: boolean;
+}
+
+let lastFailure: SaveFailure | null = null;
+
+/** Why the most recent save failed, or null when it succeeded. */
+export function lastSaveFailure(): SaveFailure | null {
+  return lastFailure;
+}
+
+/**
+ * What this tab last loaded or saved, so a save can tell when another tab changed storage since.
+ * Tied to the Storage object, so a fresh storage (or a test's fresh window) starts unknown.
+ */
+let baseline: { ls: Storage; raw: string | null } | null = null;
+
+function remember(ls: Storage, raw: string | null) {
+  baseline = { ls, raw };
+}
+
+function knownBaseline(ls: Storage): string | null | undefined {
+  return baseline && baseline.ls === ls ? baseline.raw : undefined;
+}
+
+/** True when both saved-copy slots hold distinct copies and neither is this raw value. */
+function copySlotsFull(ls: Storage, raw: string): boolean {
+  try {
+    const kept = ls.getItem(CORRUPT_KEY);
+    const displaced = ls.getItem(DISPLACED_KEY);
+    return Boolean(kept && kept !== raw && displaced && displaced !== raw);
+  } catch {
+    return false;
+  }
+}
+
+function isNewerVersion(raw: string): boolean {
+  const version = storedVersion(raw);
+  return version !== null && version > 1;
+}
+
 export function saveData(data: AppData): boolean {
+  return saveDataDetailed(data).ok;
+}
+
+export function saveDataDetailed(data: AppData): SaveResult {
+  const fail = (failure: SaveFailure): SaveResult => {
+    lastFailure = failure;
+    return { ok: false, data, failure };
+  };
   const ls = storage();
-  if (!ls) return false;
+  if (!ls) return fail('storage');
   // Validate before writing so an invalid in-memory state cannot replace good stored data.
   const valid = validateAppData(data);
-  if (!valid) return false;
+  if (!valid) return fail('invalid');
   try {
     const previous = ls.getItem(DATA_KEY);
     if (previous) {
-      const version = storedVersion(previous);
       // Data written by a newer version of the app must not be replaced by this one.
-      if (version !== null && version > 1) return false;
+      if (isNewerVersion(previous)) return fail('newer-version');
+    }
+
+    let toWrite: AppData = valid;
+    let mergedFromOtherTab = false;
+    const base = knownBaseline(ls);
+    if (base !== undefined && previous !== base) {
+      // Another tab saved (or cleared) since this tab last loaded or saved.
+      if (previous !== null && !isStrictlyValid(previous)) {
+        // Damaged data from elsewhere is handled by the protection below, which sets it aside first.
+      } else {
+        const baseData = base !== null && isStrictlyValid(base) ? (validateAppData(JSON.parse(base)) as AppData) : emptyData();
+        const storedData = previous !== null ? (validateAppData(JSON.parse(previous)) as AppData) : emptyData();
+        const merged = validateAppData(mergeThreeWay(baseData, valid, storedData));
+        // If the merge cannot be stored in full (for example a list would pass its limit), refuse instead of dropping records.
+        if (!merged) return fail('conflict');
+        toWrite = merged;
+        mergedFromOtherTab = true;
+      }
+    }
+
+    if (previous) {
       let previousOk = false;
       try {
         previousOk = Boolean(validateAppData(JSON.parse(previous)));
@@ -190,13 +277,187 @@ export function saveData(data: AppData): boolean {
         previousOk = false;
       }
       // If the unreadable previous value cannot be set aside, do not replace it.
-      if (!previousOk && !keepCopy(previous)) return false;
+      if (!previousOk && !keepCopy(previous)) return fail(copySlotsFull(ls, previous) ? 'copies-full' : 'storage');
     }
-    ls.setItem(DATA_KEY, JSON.stringify(valid));
-    return true;
+    const serialized = JSON.stringify(toWrite);
+    ls.setItem(DATA_KEY, serialized);
+    remember(ls, serialized);
+    lastFailure = null;
+    return { ok: true, data: toWrite, mergedFromOtherTab };
+  } catch {
+    return fail('storage');
+  }
+}
+
+/**
+ * Remove one saved copy after the user has downloaded it, so a free slot lets saving resume.
+ * Only the two saved-copy slots can be removed this way; current data is never touched.
+ */
+export function removeSavedCopy(key: string): boolean {
+  const ls = storage();
+  if (!ls) return false;
+  if (key !== CORRUPT_KEY && key !== DISPLACED_KEY) return false;
+  try {
+    ls.removeItem(key);
+    return ls.getItem(key) === null;
   } catch {
     return false;
   }
+}
+
+/** Current stored data as raw text, for offering a download before it is reset. */
+export function readCurrentRaw(): string | null {
+  const ls = storage();
+  if (!ls) return null;
+  try {
+    return ls.getItem(DATA_KEY);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Called when another tab changes storage. Returns the data this tab should show,
+ * merging this tab's unsaved changes with what the other tab stored, or null when nothing changed.
+ * Does not write.
+ */
+export function syncFromOtherTab(local: AppData): { data: AppData; recovered: boolean } | null {
+  const ls = storage();
+  if (!ls) return null;
+  let current: string | null;
+  try {
+    current = ls.getItem(DATA_KEY);
+  } catch {
+    return null;
+  }
+  const base = knownBaseline(ls);
+  if (base !== undefined && current === base) return null;
+  if (current !== null && isNewerVersion(current)) return null;
+  if (current !== null && !isStrictlyValid(current)) {
+    const loaded = loadData();
+    return { data: loaded.data, recovered: loaded.recovered };
+  }
+  const storedData = current !== null ? (validateAppData(JSON.parse(current)) as AppData) : emptyData();
+  const baseData = base !== undefined && base !== null && isStrictlyValid(base) ? (validateAppData(JSON.parse(base)) as AppData) : storedData;
+  const localValid = validateAppData(local) ?? storedData;
+  const merged = validateAppData(mergeThreeWay(baseData, localValid, storedData)) ?? storedData;
+  remember(ls, current);
+  return { data: merged, recovered: false };
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+/**
+ * Pick one version of a record that exists in this tab and in storage.
+ * A side that still matches the baseline did not change it, so the other side wins.
+ * If both changed it differently, the stored version is kept.
+ */
+function pickChanged<T>(base: T | undefined, local: T, stored: T): T {
+  if (base !== undefined && sameJson(local, base)) return stored;
+  if (base !== undefined && sameJson(stored, base)) return local;
+  if (sameJson(local, stored)) return local;
+  return stored;
+}
+
+/**
+ * Three-way merge of a list by id.
+ * Records added on either side are kept. A record deleted on one side stays deleted
+ * unless the other side changed it after the baseline.
+ */
+function mergeList3<T extends { id: string }>(
+  base: T[],
+  local: T[],
+  stored: T[],
+  mergeSame?: (base: T | undefined, local: T, stored: T) => T,
+): T[] {
+  const baseMap = new Map(base.map((x) => [x.id, x]));
+  const localMap = new Map(local.map((x) => [x.id, x]));
+  const storedMap = new Map(stored.map((x) => [x.id, x]));
+  const order: string[] = [];
+  const seen = new Set<string>();
+  for (const x of [...stored, ...local]) {
+    if (seen.has(x.id)) continue;
+    seen.add(x.id);
+    order.push(x.id);
+  }
+  const out: T[] = [];
+  for (const id of order) {
+    const b = baseMap.get(id);
+    const l = localMap.get(id);
+    const s = storedMap.get(id);
+    if (l && s) {
+      out.push(mergeSame ? mergeSame(b, l, s) : pickChanged(b, l, s));
+    } else if (l && !s) {
+      if (!b) out.push(l); // added in this tab
+      else if (!sameJson(l, b)) out.push(l); // changed here, deleted elsewhere: keep the change
+      // otherwise deleted in the other tab
+    } else if (!l && s) {
+      if (!b) out.push(s); // added in the other tab
+      else if (!sameJson(s, b)) out.push(s); // changed elsewhere, deleted here: keep the change
+      // otherwise deleted in this tab
+    }
+  }
+  return out;
+}
+
+function mergeRecord3<T>(base: Record<string, T>, local: Record<string, T>, stored: Record<string, T>): Record<string, T> {
+  const out: Record<string, T> = {};
+  const keys = new Set([...Object.keys(stored), ...Object.keys(local), ...Object.keys(base)]);
+  for (const key of keys) {
+    const bHas = Object.prototype.hasOwnProperty.call(base, key);
+    const lHas = Object.prototype.hasOwnProperty.call(local, key);
+    const sHas = Object.prototype.hasOwnProperty.call(stored, key);
+    if (lHas && sHas) out[key] = pickChanged(bHas ? base[key] : undefined, local[key], stored[key]);
+    else if (lHas) {
+      if (!bHas) out[key] = local[key];
+      else if (!sameJson(local[key], base[key])) out[key] = local[key];
+    } else if (sHas) {
+      if (!bHas) out[key] = stored[key];
+      else if (!sameJson(stored[key], base[key])) out[key] = stored[key];
+    }
+  }
+  return out;
+}
+
+function mergeCycle3(base: Cycle | undefined, local: Cycle, stored: Cycle): Cycle {
+  const b = base ?? { ...stored, notes: [], progress: {}, ballot: null };
+  const scalars = pickChanged(
+    base ? { ...base, notes: [], progress: {}, ballot: null } : undefined,
+    { ...local, notes: [], progress: {}, ballot: null },
+    { ...stored, notes: [], progress: {}, ballot: null },
+  );
+  return {
+    ...scalars,
+    notes: mergeList3<Note>(b.notes, local.notes, stored.notes),
+    progress: mergeRecord3(b.progress, local.progress, stored.progress),
+    ballot: pickChanged(base ? base.ballot : undefined, local.ballot, stored.ballot),
+  };
+}
+
+function mergeClub3(base: Club | undefined, local: Club, stored: Club): Club {
+  const b = base ?? { ...stored, members: [], cycles: [] };
+  const scalars = pickChanged(
+    base ? { ...base, members: [], cycles: [] } : undefined,
+    { ...local, members: [], cycles: [] },
+    { ...stored, members: [], cycles: [] },
+  );
+  return {
+    ...scalars,
+    members: mergeList3<Member>(b.members, local.members, stored.members),
+    cycles: mergeList3<Cycle>(b.cycles, local.cycles, stored.cycles, mergeCycle3),
+  };
+}
+
+/** Merge this tab's data with another tab's stored data, relative to what this tab last loaded or saved. */
+export function mergeThreeWay(base: AppData, local: AppData, stored: AppData): AppData {
+  return {
+    v: 1,
+    shelf: mergeList3(base.shelf, local.shelf, stored.shelf),
+    clubs: mergeList3<Club>(base.clubs, local.clubs, stored.clubs, mergeClub3),
+    bookmarks: mergeRecord3(base.bookmarks, local.bookmarks, stored.bookmarks),
+  };
 }
 
 /** Restore the set-aside copy, keeping every record that is still valid. */
@@ -243,7 +504,9 @@ export function restoreRecoveredCopy(): LoadResult | null {
   const merged = validateAppData(mergeAppData(current, recovered.data, skipped));
   if (!merged) return null;
   try {
-    ls.setItem(DATA_KEY, JSON.stringify(merged));
+    const serialized = JSON.stringify(merged);
+    ls.setItem(DATA_KEY, serialized);
+    remember(ls, serialized);
   } catch {
     return refused('write-failed');
   }
