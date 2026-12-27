@@ -28,8 +28,10 @@ export function App() {
   const [confirmRestore, setConfirmRestore] = useState(false);
   const [savedCopies, setSavedCopies] = useState<SavedCopy[]>([]);
   const [saveFailure, setSaveFailure] = useState<SaveFailure | null>(null);
+  /** Exact contents of the saved copies downloaded from this screen, so removal matches content, not slot. */
   const [downloadedCopies, setDownloadedCopies] = useState<string[]>([]);
   const [otherTabNote, setOtherTabNote] = useState<string | null>(null);
+  /** Content of the downloaded copy awaiting removal confirmation. */
   const [confirmRemove, setConfirmRemove] = useState<string | null>(null);
   const dataRef = useRef<AppData>(data);
   dataRef.current = data;
@@ -55,6 +57,14 @@ export function App() {
       if (!synced) return;
       setData(synced.data);
       if (synced.recovered) setRecovered(true);
+      if (synced.conflictCopyFailed) {
+        setOtherTabNote('Another tab changed the same thing you changed here, and this tab\'s version could not be kept as a recovery copy. This screen still shows your version. Download a saved copy, remove it, and save again.');
+        return;
+      }
+      if (synced.conflictCopyKept) {
+        setOtherTabNote('Another tab changed the same thing you changed here. This screen now shows the other tab\'s version, and your version was kept as a recovery copy you can download.');
+        return;
+      }
       setOtherTabNote('Another tab changed the saved data. This screen now shows those changes too.');
     };
     window.addEventListener('storage', onStorage);
@@ -66,7 +76,10 @@ export function App() {
     if (result.ok) {
       setData(result.data);
       setSaveFailure(null);
-      if (result.mergedFromOtherTab) {
+      if (result.conflictCopyKept) {
+        setOtherTabNote('Another tab had changed the same thing you changed. The other tab\'s version was kept in your saved data, and your version was kept as a recovery copy you can download.');
+        refreshSavedCopies();
+      } else if (result.mergedFromOtherTab) {
         setOtherTabNote('Another tab had saved changes. They were merged with yours, and both are kept.');
         refreshSavedCopies();
       }
@@ -85,16 +98,27 @@ export function App() {
 
   function downloadCopy(copy: SavedCopy) {
     downloadText(copy.filename, copy.raw, 'application/json');
-    setDownloadedCopies((keys) => (keys.includes(copy.key) ? keys : [...keys, copy.key]));
+    setDownloadedCopies((raws) => (raws.includes(copy.raw) ? raws : [...raws, copy.raw]));
   }
 
   function removeCopy(copy: SavedCopy) {
     setConfirmRemove(null);
-    if (!removeSavedCopy(copy.key)) {
-      setRestoreNote('That saved copy could not be removed. Nothing was changed.');
+    if (!downloadedCopies.includes(copy.raw)) {
+      refreshSavedCopies();
+      setRestoreNote('That saved copy is no longer stored as you downloaded it, so nothing was removed. Another tab may have replaced it. Download the copy shown now before removing it.');
       return;
     }
-    setDownloadedCopies((keys) => keys.filter((k) => k !== copy.key));
+    const removed = removeSavedCopy(copy.key, copy.raw);
+    if (removed !== 'removed') {
+      refreshSavedCopies();
+      setRestoreNote(
+        removed === 'missing'
+          ? 'That saved copy is no longer stored as you downloaded it, so nothing was removed. Another tab may have replaced it. Download the copy shown now before removing it.'
+          : 'That saved copy could not be removed. Nothing was changed.',
+      );
+      return;
+    }
+    setDownloadedCopies((raws) => raws.filter((raw) => raw !== copy.raw));
     refreshSavedCopies();
     setSaveError(false);
     setSaveFailure(null);
@@ -105,8 +129,8 @@ export function App() {
     return copies.map((copy) => (
       <div key={copy.key} className="flex flex-col gap-2">
         <button type="button" className={`${btnSecondary} w-full`} onClick={() => downloadCopy(copy)}>{copy.label}</button>
-        {(copy.key === 'nextchapter.data.v1.corrupt' || copy.key === 'nextchapter.data.v1.corrupt.displaced') && downloadedCopies.includes(copy.key) && (
-          confirmRemove === copy.key ? (
+        {(copy.key === 'nextchapter.data.v1.corrupt' || copy.key === 'nextchapter.data.v1.corrupt.displaced') && downloadedCopies.includes(copy.raw) && (
+          confirmRemove === copy.raw ? (
             <div className="space-y-2 rounded-xl border border-[#E7C7B4] bg-white px-3 py-3" role="group" aria-label="Confirm removal">
               <p>Remove this saved copy from this device? Keep the download if you still need it.</p>
               <div className="flex gap-2">
@@ -115,7 +139,7 @@ export function App() {
               </div>
             </div>
           ) : (
-            <button type="button" className={`${btnSecondary} w-full`} onClick={() => setConfirmRemove(copy.key)}>Remove this saved copy</button>
+            <button type="button" className={`${btnSecondary} w-full`} onClick={() => setConfirmRemove(copy.raw)}>Remove this saved copy</button>
           )
         )}
       </div>
@@ -211,6 +235,8 @@ export function App() {
                     ? 'This device could not save your latest change. The data on this device was saved by a newer version of NextChapter, so it was not replaced.'
                     : saveFailure === 'conflict'
                       ? 'This device could not save your latest change. Another tab changed the saved data, and the two versions could not be merged safely, so nothing was changed. Reload to see the latest data.'
+                      : saveFailure === 'conflict-copy'
+                        ? 'This device could not save your latest change. Another tab changed the same thing you changed, and your version could not be kept as a recovery copy, so nothing was changed and your version is still on this screen. Download a saved copy, remove it, and try again.'
                       : 'This device could not save your latest change. Free up storage or export a backup from Share.'}
               </p>
             )}

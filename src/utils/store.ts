@@ -181,6 +181,8 @@ export type SaveFailure =
   | 'newer-version'
   /** Another tab changed the stored data and the two versions could not be merged safely. Nothing was written. */
   | 'conflict'
+  /** Both tabs changed the same field, and this tab's version could not be kept as a recovery copy. Nothing was written. */
+  | 'conflict-copy'
   /** The data to save was not valid. */
   | 'invalid';
 
@@ -191,6 +193,8 @@ export interface SaveResult {
   failure?: SaveFailure;
   /** True when another tab had saved since this tab last loaded or saved, and its changes were merged in. */
   mergedFromOtherTab?: boolean;
+  /** True when both tabs changed the same field and this tab's overwritten version was kept as a recovery copy. */
+  conflictCopyKept?: boolean;
 }
 
 let lastFailure: SaveFailure | null = null;
@@ -253,6 +257,7 @@ export function saveDataDetailed(data: AppData): SaveResult {
 
     let toWrite: AppData = valid;
     let mergedFromOtherTab = false;
+    let conflictCopyKept = false;
     const base = knownBaseline(ls);
     if (base !== undefined && previous !== base) {
       // Another tab saved (or cleared) since this tab last loaded or saved.
@@ -261,9 +266,16 @@ export function saveDataDetailed(data: AppData): SaveResult {
       } else {
         const baseData = base !== null && isStrictlyValid(base) ? (validateAppData(JSON.parse(base)) as AppData) : emptyData();
         const storedData = previous !== null ? (validateAppData(JSON.parse(previous)) as AppData) : emptyData();
-        const merged = validateAppData(mergeThreeWay(baseData, valid, storedData));
+        const conflicts: ConflictSink = { count: 0 };
+        const merged = validateAppData(mergeThreeWay(baseData, valid, storedData, conflicts));
         // If the merge cannot be stored in full (for example a list would pass its limit), refuse instead of dropping records.
         if (!merged) return fail('conflict');
+        if (conflicts.count > 0) {
+          // Both tabs changed the same field, so this tab's version is not in the merged data.
+          // Keep this tab's full version as a recovery copy before writing, and refuse if it cannot be kept.
+          if (!keepCopy(JSON.stringify(valid))) return fail('conflict-copy');
+          conflictCopyKept = true;
+        }
         toWrite = merged;
         mergedFromOtherTab = true;
       }
@@ -283,25 +295,42 @@ export function saveDataDetailed(data: AppData): SaveResult {
     ls.setItem(DATA_KEY, serialized);
     remember(ls, serialized);
     lastFailure = null;
-    return { ok: true, data: toWrite, mergedFromOtherTab };
+    return { ok: true, data: toWrite, mergedFromOtherTab, conflictCopyKept };
   } catch {
     return fail('storage');
   }
 }
 
+export type RemoveCopyResult =
+  /** The downloaded copy was removed. */
+  | 'removed'
+  /** The downloaded copy is no longer stored in either slot, so nothing was removed. */
+  | 'missing'
+  /** Storage refused the removal. */
+  | 'failed';
+
 /**
- * Remove one saved copy after the user has downloaded it, so a free slot lets saving resume.
+ * Remove the saved copy the user downloaded, so a free slot lets saving resume.
+ * The copy is identified by the exact content that was downloaded, not by its slot:
+ * another tab may have removed it and a different copy may now sit in the same slot.
  * Only the two saved-copy slots can be removed this way; current data is never touched.
  */
-export function removeSavedCopy(key: string): boolean {
+export function removeSavedCopy(key: string, downloadedRaw: string): RemoveCopyResult {
   const ls = storage();
-  if (!ls) return false;
-  if (key !== CORRUPT_KEY && key !== DISPLACED_KEY) return false;
+  if (!ls) return 'failed';
+  if (key !== CORRUPT_KEY && key !== DISPLACED_KEY) return 'failed';
+  if (typeof downloadedRaw !== 'string') return 'failed';
   try {
-    ls.removeItem(key);
-    return ls.getItem(key) === null;
+    // Prefer the slot the copy was downloaded from, then the other slot if the copy moved there.
+    const other = key === CORRUPT_KEY ? DISPLACED_KEY : CORRUPT_KEY;
+    for (const slot of [key, other]) {
+      if (ls.getItem(slot) !== downloadedRaw) continue;
+      ls.removeItem(slot);
+      return ls.getItem(slot) === null ? 'removed' : 'failed';
+    }
+    return 'missing';
   } catch {
-    return false;
+    return 'failed';
   }
 }
 
@@ -321,7 +350,7 @@ export function readCurrentRaw(): string | null {
  * merging this tab's unsaved changes with what the other tab stored, or null when nothing changed.
  * Does not write.
  */
-export function syncFromOtherTab(local: AppData): { data: AppData; recovered: boolean } | null {
+export function syncFromOtherTab(local: AppData): { data: AppData; recovered: boolean; conflictCopyKept?: boolean; conflictCopyFailed?: boolean } | null {
   const ls = storage();
   if (!ls) return null;
   let current: string | null;
@@ -340,7 +369,18 @@ export function syncFromOtherTab(local: AppData): { data: AppData; recovered: bo
   const storedData = current !== null ? (validateAppData(JSON.parse(current)) as AppData) : emptyData();
   const baseData = base !== undefined && base !== null && isStrictlyValid(base) ? (validateAppData(JSON.parse(base)) as AppData) : storedData;
   const localValid = validateAppData(local) ?? storedData;
-  const merged = validateAppData(mergeThreeWay(baseData, localValid, storedData)) ?? storedData;
+  const conflicts: ConflictSink = { count: 0 };
+  const merged = validateAppData(mergeThreeWay(baseData, localValid, storedData, conflicts)) ?? storedData;
+  if (conflicts.count > 0 && !sameJson(localValid, merged)) {
+    // This tab changed the same field as the other tab. Keep this tab's version as a recovery copy.
+    if (!keepCopy(JSON.stringify(localValid))) {
+      // Could not keep it: leave this tab showing its own version, and do not move the baseline,
+      // so the next save tries again and reports the problem.
+      return { data: localValid, recovered: false, conflictCopyFailed: true };
+    }
+    remember(ls, current);
+    return { data: merged, recovered: false, conflictCopyKept: true };
+  }
   remember(ls, current);
   return { data: merged, recovered: false };
 }
@@ -349,15 +389,22 @@ function sameJson(a: unknown, b: unknown): boolean {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
+/** Counts fields that both tabs changed differently, where one version has to give way. */
+interface ConflictSink {
+  count: number;
+}
+
 /**
  * Pick one version of a record that exists in this tab and in storage.
  * A side that still matches the baseline did not change it, so the other side wins.
  * If both changed it differently, the stored version is kept.
  */
-function pickChanged<T>(base: T | undefined, local: T, stored: T): T {
+function pickChanged<T>(base: T | undefined, local: T, stored: T, conflicts?: ConflictSink): T {
   if (base !== undefined && sameJson(local, base)) return stored;
   if (base !== undefined && sameJson(stored, base)) return local;
   if (sameJson(local, stored)) return local;
+  // Both changed it differently (or both added it differently): the stored version is kept.
+  if (conflicts) conflicts.count += 1;
   return stored;
 }
 
@@ -371,6 +418,7 @@ function mergeList3<T extends { id: string }>(
   local: T[],
   stored: T[],
   mergeSame?: (base: T | undefined, local: T, stored: T) => T,
+  conflicts?: ConflictSink,
 ): T[] {
   const baseMap = new Map(base.map((x) => [x.id, x]));
   const localMap = new Map(local.map((x) => [x.id, x]));
@@ -388,7 +436,7 @@ function mergeList3<T extends { id: string }>(
     const l = localMap.get(id);
     const s = storedMap.get(id);
     if (l && s) {
-      out.push(mergeSame ? mergeSame(b, l, s) : pickChanged(b, l, s));
+      out.push(mergeSame ? mergeSame(b, l, s) : pickChanged(b, l, s, conflicts));
     } else if (l && !s) {
       if (!b) out.push(l); // added in this tab
       else if (!sameJson(l, b)) out.push(l); // changed here, deleted elsewhere: keep the change
@@ -402,14 +450,14 @@ function mergeList3<T extends { id: string }>(
   return out;
 }
 
-function mergeRecord3<T>(base: Record<string, T>, local: Record<string, T>, stored: Record<string, T>): Record<string, T> {
+function mergeRecord3<T>(base: Record<string, T>, local: Record<string, T>, stored: Record<string, T>, conflicts?: ConflictSink): Record<string, T> {
   const out: Record<string, T> = {};
   const keys = new Set([...Object.keys(stored), ...Object.keys(local), ...Object.keys(base)]);
   for (const key of keys) {
     const bHas = Object.prototype.hasOwnProperty.call(base, key);
     const lHas = Object.prototype.hasOwnProperty.call(local, key);
     const sHas = Object.prototype.hasOwnProperty.call(stored, key);
-    if (lHas && sHas) out[key] = pickChanged(bHas ? base[key] : undefined, local[key], stored[key]);
+    if (lHas && sHas) out[key] = pickChanged(bHas ? base[key] : undefined, local[key], stored[key], conflicts);
     else if (lHas) {
       if (!bHas) out[key] = local[key];
       else if (!sameJson(local[key], base[key])) out[key] = local[key];
@@ -421,42 +469,44 @@ function mergeRecord3<T>(base: Record<string, T>, local: Record<string, T>, stor
   return out;
 }
 
-function mergeCycle3(base: Cycle | undefined, local: Cycle, stored: Cycle): Cycle {
+function mergeCycle3(base: Cycle | undefined, local: Cycle, stored: Cycle, conflicts?: ConflictSink): Cycle {
   const b = base ?? { ...stored, notes: [], progress: {}, ballot: null };
   const scalars = pickChanged(
     base ? { ...base, notes: [], progress: {}, ballot: null } : undefined,
     { ...local, notes: [], progress: {}, ballot: null },
     { ...stored, notes: [], progress: {}, ballot: null },
+    conflicts,
   );
   return {
     ...scalars,
-    notes: mergeList3<Note>(b.notes, local.notes, stored.notes),
-    progress: mergeRecord3(b.progress, local.progress, stored.progress),
-    ballot: pickChanged(base ? base.ballot : undefined, local.ballot, stored.ballot),
+    notes: mergeList3<Note>(b.notes, local.notes, stored.notes, undefined, conflicts),
+    progress: mergeRecord3(b.progress, local.progress, stored.progress, conflicts),
+    ballot: pickChanged(base ? base.ballot : undefined, local.ballot, stored.ballot, conflicts),
   };
 }
 
-function mergeClub3(base: Club | undefined, local: Club, stored: Club): Club {
+function mergeClub3(base: Club | undefined, local: Club, stored: Club, conflicts?: ConflictSink): Club {
   const b = base ?? { ...stored, members: [], cycles: [] };
   const scalars = pickChanged(
     base ? { ...base, members: [], cycles: [] } : undefined,
     { ...local, members: [], cycles: [] },
     { ...stored, members: [], cycles: [] },
+    conflicts,
   );
   return {
     ...scalars,
-    members: mergeList3<Member>(b.members, local.members, stored.members),
-    cycles: mergeList3<Cycle>(b.cycles, local.cycles, stored.cycles, mergeCycle3),
+    members: mergeList3<Member>(b.members, local.members, stored.members, undefined, conflicts),
+    cycles: mergeList3<Cycle>(b.cycles, local.cycles, stored.cycles, (bb, l, s) => mergeCycle3(bb, l, s, conflicts), conflicts),
   };
 }
 
 /** Merge this tab's data with another tab's stored data, relative to what this tab last loaded or saved. */
-export function mergeThreeWay(base: AppData, local: AppData, stored: AppData): AppData {
+export function mergeThreeWay(base: AppData, local: AppData, stored: AppData, conflicts?: ConflictSink): AppData {
   return {
     v: 1,
-    shelf: mergeList3(base.shelf, local.shelf, stored.shelf),
-    clubs: mergeList3<Club>(base.clubs, local.clubs, stored.clubs, mergeClub3),
-    bookmarks: mergeRecord3(base.bookmarks, local.bookmarks, stored.bookmarks),
+    shelf: mergeList3(base.shelf, local.shelf, stored.shelf, undefined, conflicts),
+    clubs: mergeList3<Club>(base.clubs, local.clubs, stored.clubs, (b, l, s) => mergeClub3(b, l, s, conflicts), conflicts),
+    bookmarks: mergeRecord3(base.bookmarks, local.bookmarks, stored.bookmarks, conflicts),
   };
 }
 

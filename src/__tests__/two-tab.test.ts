@@ -116,12 +116,100 @@ describe('two tabs: a save does not lose what another tab saved', () => {
     loadData();
     assert.equal(saveData(emptyData()), false);
     assert.equal(lastSaveFailure(), 'copies-full');
-    assert.equal(removeSavedCopy(DATA), false, 'current data cannot be removed as a saved copy');
-    assert.equal(removeSavedCopy(DISPLACED), true);
+    assert.equal(removeSavedCopy(DATA, '{third damaged'), 'failed', 'current data cannot be removed as a saved copy');
+    assert.equal(removeSavedCopy(DISPLACED, '{second damaged'), 'removed');
     assert.equal(ls.getItem(DISPLACED), null);
     assert.equal(saveData(emptyData()), true);
     assert.equal(ls.getItem(CORRUPT), '{first damaged');
     assert.equal(ls.getItem(DISPLACED), '{third damaged', 'the damaged current data was set aside in the freed slot');
     assert.deepEqual(listSavedCopies().map((c) => c.raw).sort(), ['{first damaged', '{third damaged']);
+  });
+});
+
+describe('two tabs: removing a replaced recovery copy and conflicting edits', () => {
+  function fresh() {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    return localStorage;
+  }
+
+  it('does not delete a different copy that replaced the downloaded one in the same slot', () => {
+    const ls = fresh();
+    ls.setItem(CORRUPT, '{copy A');
+    ls.setItem(DATA, JSON.stringify(withShelf(book('bk_start', 'Starting book'))));
+    loadData();
+    const downloaded = '{copy A';
+    // Another tab removes copy A, and a different copy takes the same slot.
+    ls.removeItem(CORRUPT);
+    ls.setItem(CORRUPT, '{copy B, the only one left');
+    assert.equal(removeSavedCopy(CORRUPT, downloaded), 'missing');
+    assert.equal(ls.getItem(CORRUPT), '{copy B, the only one left', 'the replacement copy is kept');
+  });
+
+  it('removes the downloaded copy if it moved to the other slot, and leaves a replacement alone', () => {
+    const ls = fresh();
+    ls.setItem(CORRUPT, '{copy B');
+    ls.setItem(DISPLACED, '{copy A');
+    assert.equal(removeSavedCopy(CORRUPT, '{copy A'), 'removed');
+    assert.equal(ls.getItem(DISPLACED), null);
+    assert.equal(ls.getItem(CORRUPT), '{copy B');
+  });
+
+  it('keeps the overwritten edit as a recovery copy when both tabs change the same field', () => {
+    const ls = fresh();
+    ls.setItem(DATA, JSON.stringify(withShelf(book('bk_start', 'Starting book'))));
+    const tabB = loadData().data;
+    // Tab A changes the title and saves.
+    const tabAData = withShelf({ ...book('bk_start', 'Title from tab A') });
+    ls.setItem(DATA, JSON.stringify(tabAData));
+    // Tab B, which has not seen that save, changes the same title.
+    const result = saveDataDetailed(withShelf({ ...book('bk_start', 'Title from tab B') }));
+    assert.equal(result.ok, true);
+    assert.equal(result.conflictCopyKept, true);
+    const stored = JSON.parse(ls.getItem(DATA)!) as AppData;
+    assert.equal(stored.shelf[0].title, 'Title from tab A');
+    assert.equal(result.data.shelf[0].title, 'Title from tab A');
+    const copies = listSavedCopies().map((c) => c.raw);
+    assert.ok(copies.some((raw) => raw.includes('Title from tab B')), 'tab B version is kept as a recovery copy');
+    void tabB;
+  });
+
+  it('refuses the save when the overwritten edit cannot be kept as a recovery copy', () => {
+    const ls = fresh();
+    ls.setItem(DATA, JSON.stringify(withShelf(book('bk_start', 'Starting book'))));
+    loadData();
+    ls.setItem(CORRUPT, '{first damaged');
+    ls.setItem(DISPLACED, '{second damaged');
+    const other = JSON.stringify(withShelf(book('bk_start', 'Title from tab A')));
+    ls.setItem(DATA, other);
+    const result = saveDataDetailed(withShelf(book('bk_start', 'Title from tab B')));
+    assert.equal(result.ok, false);
+    assert.equal(result.failure, 'conflict-copy');
+    assert.equal(ls.getItem(DATA), other, 'nothing was written');
+    assert.equal(ls.getItem(CORRUPT), '{first damaged');
+    assert.equal(ls.getItem(DISPLACED), '{second damaged');
+  });
+
+  it('does not call a merge of different fields a conflict', () => {
+    const ls = fresh();
+    ls.setItem(DATA, JSON.stringify(withShelf(book('bk_start', 'Starting book'))));
+    const tabA = loadData().data;
+    ls.setItem(DATA, JSON.stringify(withShelf(book('bk_b', 'Book from tab B'), book('bk_start', 'Starting book'))));
+    const result = saveDataDetailed({ ...tabA, shelf: [book('bk_a', 'Book from tab A'), ...tabA.shelf] });
+    assert.equal(result.ok, true);
+    assert.ok(!result.conflictCopyKept);
+    assert.equal(ls.getItem(CORRUPT), null);
+  });
+
+  it('keeps this tab\'s version as a recovery copy when another tab\'s save arrives for the same field', () => {
+    const ls = fresh();
+    ls.setItem(DATA, JSON.stringify(withShelf(book('bk_start', 'Starting book'))));
+    loadData();
+    ls.setItem(DATA, JSON.stringify(withShelf(book('bk_start', 'Title from tab A'))));
+    const synced = syncFromOtherTab(withShelf(book('bk_start', 'Title from tab B')));
+    assert.ok(synced);
+    assert.equal(synced!.conflictCopyKept, true);
+    assert.equal(synced!.data.shelf[0].title, 'Title from tab A');
+    assert.ok(listSavedCopies().some((c) => c.raw.includes('Title from tab B')));
   });
 });
