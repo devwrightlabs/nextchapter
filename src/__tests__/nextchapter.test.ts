@@ -24,7 +24,7 @@ import {
 import { buildClubUrl, decodeClubShare, encodeClubShare, parseImport } from '../utils/shareLinks.ts';
 import { getPiInitConfig, isPiSandbox, signInWithPi } from '../utils/piSdk.ts';
 import { copyClubWithNewIds, salvageAppData } from '../utils/model.ts';
-import { loadData, saveData, restoreRecoveredCopy, readRecoveredCopy } from '../utils/store.ts';
+import { loadData, saveData, restoreRecoveredCopy, readRecoveredCopy, listSavedCopies } from '../utils/store.ts';
 import { createClubLink, toShareClub } from '../utils/shareLinks.ts';
 import { SAMPLE_CLUB } from '../data/sampleClub.ts';
 import worker from '../../pages/_worker.js';
@@ -668,6 +668,101 @@ describe('restore follow-ups: preserve unreadable current data, count skipped re
     localStorage.setItem = originalSet;
     assert.equal(loaded.recovered, true);
     assert.equal(loaded.copyFailed, true);
-    assert.equal(loaded.hasRecoveredCopy, false);
+    // The unreadable data is still on the device, so it is offered for download.
+    assert.equal(loaded.hasRecoveredCopy, true);
+    assert.deepEqual(listSavedCopies().map((c) => c.raw), ['{"v":1,"shelf":"oops"}']);
+  });
+});
+
+describe('recovery copies: keep every distinct copy, download each, and refuse newer data on save', () => {
+  const CORRUPT = 'nextchapter.data.v1.corrupt';
+  const DISPLACED = 'nextchapter.data.v1.corrupt.displaced';
+  const DATA = 'nextchapter.data.v1';
+
+  function fresh() {
+    const localStorage = memoryStorage();
+    (globalThis as unknown as { window: unknown }).window = { localStorage };
+    return localStorage;
+  }
+
+  function copies(ls: ReturnType<typeof memoryStorage>) {
+    return [ls.getItem(DATA), ls.getItem(CORRUPT), ls.getItem(DISPLACED)];
+  }
+
+  it('keeps the earlier recovered copy when a different, longer damaged copy arrives', () => {
+    const ls = fresh();
+    const earlier = '{earlier damaged';
+    const longer = '{"v":1,"shelf":[{"id":"bk_later","title":"A different and longer damaged copy"';
+    assert.ok(longer.length > earlier.length);
+    ls.setItem(CORRUPT, earlier);
+    ls.setItem(DATA, longer);
+    const loaded = loadData();
+    assert.equal(loaded.recovered, true);
+    assert.equal(loaded.copyFailed, false);
+    assert.ok(copies(ls).includes(earlier), 'the earlier copy is kept');
+    assert.ok(copies(ls).includes(longer), 'the longer copy is kept');
+    assert.equal(ls.getItem(CORRUPT), earlier, 'the earlier copy stays in its slot');
+    assert.equal(ls.getItem(DISPLACED), longer, 'the different longer copy is kept beside it');
+    const downloads = listSavedCopies();
+    assert.deepEqual(downloads.map((c) => c.raw).sort(), [earlier, longer].sort());
+    assert.ok(downloads.some((c) => c.key === DISPLACED && c.filename === 'nextchapter-set-aside-copy.json'));
+    assert.ok(downloads.some((c) => c.key === CORRUPT));
+  });
+
+  it('still keeps a different shorter damaged copy beside the earlier one', () => {
+    const ls = fresh();
+    const earlier = '{"v":1,"shelf":[{"id":"bk_first","title":"Earlier and longer damaged copy"';
+    const shorter = '{short';
+    ls.setItem(CORRUPT, earlier);
+    ls.setItem(DATA, shorter);
+    loadData();
+    assert.equal(ls.getItem(CORRUPT), earlier);
+    assert.equal(ls.getItem(DISPLACED), shorter);
+    assert.deepEqual(listSavedCopies().map((c) => c.raw).sort(), [earlier, shorter].sort());
+  });
+
+  it('does not replace either saved copy when a third distinct damaged copy arrives', () => {
+    const ls = fresh();
+    const first = '{first damaged copy';
+    const second = '{second damaged copy, different';
+    const third = '{"v":1,"shelf":"third distinct damaged copy that is longer than both"';
+    ls.setItem(CORRUPT, first);
+    ls.setItem(DISPLACED, second);
+    ls.setItem(DATA, third);
+    const loaded = loadData();
+    assert.equal(loaded.copyFailed, true);
+    assert.equal(ls.getItem(CORRUPT), first);
+    assert.equal(ls.getItem(DISPLACED), second);
+    assert.equal(ls.getItem(DATA), third, 'the third copy stays where it was stored');
+    const downloads = listSavedCopies().map((c) => c.raw);
+    assert.ok(downloads.includes(first));
+    assert.ok(downloads.includes(second));
+    assert.ok(downloads.includes(third));
+    assert.equal(saveData(emptyData()), false, 'a save must not drop the third copy');
+    assert.equal(ls.getItem(DATA), third);
+    assert.equal(ls.getItem(CORRUPT), first);
+    assert.equal(ls.getItem(DISPLACED), second);
+  });
+
+  it('lists the set-aside copy for download even after the current data is readable again', () => {
+    const ls = fresh();
+    const recovered = '{recovered damaged';
+    const displaced = '{set aside damaged copy';
+    ls.setItem(DATA, JSON.stringify(emptyData()));
+    ls.setItem(CORRUPT, recovered);
+    ls.setItem(DISPLACED, displaced);
+    const loaded = loadData();
+    assert.equal(loaded.recovered, false);
+    assert.equal(loaded.hasRecoveredCopy, true);
+    assert.deepEqual(listSavedCopies().map((c) => c.key), [CORRUPT, DISPLACED]);
+  });
+
+  it('normal saves refuse to overwrite data saved by a newer version', () => {
+    const ls = fresh();
+    const newer = JSON.stringify({ v: 2, shelf: [], clubs: [], bookmarks: {}, futureField: true });
+    ls.setItem(DATA, newer);
+    assert.equal(saveData(emptyData()), false);
+    assert.equal(ls.getItem(DATA), newer);
+    assert.equal(ls.getItem(CORRUPT), null);
   });
 });

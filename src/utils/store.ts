@@ -32,6 +32,42 @@ function storage(): Storage | null {
   }
 }
 
+export interface SavedCopy {
+  /** Storage key the copy is saved under. */
+  key: string;
+  label: string;
+  filename: string;
+  raw: string;
+}
+
+/**
+ * Every distinct saved copy of data this app could not read, including the set-aside
+ * (displaced) copy and unreadable data still stored as the current value.
+ * Identical contents are listed once.
+ */
+export function listSavedCopies(): SavedCopy[] {
+  const ls = storage();
+  if (!ls) return [];
+  const out: SavedCopy[] = [];
+  const seen = new Set<string>();
+  const add = (key: string, label: string, filename: string, raw: string | null) => {
+    if (raw === null || seen.has(raw)) return;
+    seen.add(raw);
+    out.push({ key, label, filename, raw });
+  };
+  try {
+    add(CORRUPT_KEY, 'Download recovered copy', 'nextchapter-recovered-copy.json', ls.getItem(CORRUPT_KEY));
+    add(DISPLACED_KEY, 'Download set-aside copy', 'nextchapter-set-aside-copy.json', ls.getItem(DISPLACED_KEY));
+    const current = ls.getItem(DATA_KEY);
+    if (current !== null && !isStrictlyValid(current)) {
+      add(DATA_KEY, 'Download unreadable data on this device', 'nextchapter-unreadable-data.json', current);
+    }
+  } catch {
+    return out;
+  }
+  return out;
+}
+
 export function readRecoveredCopy(): string | null {
   const ls = storage();
   if (!ls) return null;
@@ -47,11 +83,13 @@ function keepCopy(raw: string): boolean {
   const ls = storage();
   if (!ls) return false;
   try {
-    // Never overwrite an earlier set-aside copy with a later, smaller one.
     const existing = ls.getItem(CORRUPT_KEY);
     if (existing === raw) return true;
-    // An earlier, larger copy stays put; keep this different copy beside it instead of losing it.
-    if (existing && existing.length >= raw.length) return preserveDisplaced(raw);
+    // A different earlier copy stays where it is, whatever its length.
+    // Keep this copy beside it, or refuse if both slots already hold other distinct copies.
+    if (existing) return preserveDisplaced(raw);
+    const displaced = ls.getItem(DISPLACED_KEY);
+    if (displaced === raw) return true;
     ls.setItem(CORRUPT_KEY, raw);
     return ls.getItem(CORRUPT_KEY) === raw;
   } catch {
@@ -126,11 +164,11 @@ export function loadData(): LoadResult {
   } catch {
     return { data: emptyData(), recovered: false, dropped: 0, hasRecoveredCopy: false };
   }
-  if (!raw) return { data: emptyData(), recovered: false, dropped: 0, hasRecoveredCopy: Boolean(readRecoveredCopy()) };
+  if (!raw) return { data: emptyData(), recovered: false, dropped: 0, hasRecoveredCopy: listSavedCopies().length > 0 };
   const result = parseStored(raw);
   // Keep the original bytes. Do not replace the stored value with empty or partial data here.
   const copyFailed = result.recovered ? !keepCopy(raw) : false;
-  return { ...result, hasRecoveredCopy: Boolean(readRecoveredCopy()), copyFailed };
+  return { ...result, hasRecoveredCopy: listSavedCopies().length > 0, copyFailed };
 }
 
 export function saveData(data: AppData): boolean {
@@ -142,6 +180,9 @@ export function saveData(data: AppData): boolean {
   try {
     const previous = ls.getItem(DATA_KEY);
     if (previous) {
+      const version = storedVersion(previous);
+      // Data written by a newer version of the app must not be replaced by this one.
+      if (version !== null && version > 1) return false;
       let previousOk = false;
       try {
         previousOk = Boolean(validateAppData(JSON.parse(previous)));
